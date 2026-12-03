@@ -1,0 +1,440 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Real-time cost collector (latency track).
+
+Reads usage metrics from Cloud Monitoring in complete 5-minute windows and appends them to a
+BigQuery table (default `rt_metric_samples`). All pricing / cost logic lives in SQL views.
+Optionally (ALERTS_ENABLED) it then calls the alert procedure and posts new alerts to Slack.
+
+Designed to run as a Cloud Run job every 5 minutes. Standard library only (no client
+libraries): Monitoring REST API in, BigQuery load job out.
+
+Each run re-reads the last LOOKBACK_MINUTES of complete windows, so late-arriving points are
+picked up; the views keep the newest copy of each (driver, window, dimensions) row.
+
+Environment variables
+  BQ_PROJECT_ID       Project that hosts the BigQuery dataset (required)
+  BQ_DATASET_ID       Dataset for the samples table (required)
+  BQ_TABLE_ID         Samples table (default rt_metric_samples)
+  BQ_LOCATION         Dataset location (default US)
+  METRICS_PROJECTS    Comma-separated projects to query. A metrics-scope (scoping) project
+                      returns series for every project in its scope. (default BQ_PROJECT_ID)
+  LOOKBACK_MINUTES    Minutes of complete windows to (re-)read each run (default 45)
+  SETTLE_MINUTES      Ignore windows ending less than this many minutes ago (default 4)
+  ALIGN_SECONDS       Window size (default 300)
+  DISABLED_DRIVERS    Comma-separated driver names to skip
+  SAMPLE_TTL_DAYS     Partition expiration used when the table is auto-created (default 35)
+  DRY_RUN             "true" = print rows instead of loading
+  SNAPSHOT_PROCEDURE  Procedure that freezes completed hours (default <BQ_PROJECT_ID>.<BQ_DATASET_ID>.sp_rt_snapshot_hourly;
+                      "none" to skip)
+  ALERTS_ENABLED      "true" = after loading, CALL the alert procedure and post new alerts to Slack
+  ALERT_PROCEDURE     Procedure to call (default <BQ_PROJECT_ID>.<BQ_DATASET_ID>.sp_rt_evaluate_alerts)
+  SLACK_WEBHOOK_SECRET  Secret Manager secret holding the Slack incoming-webhook URL
+                      (projects/<p>/secrets/<name>[/versions/<v>]); unset or empty = record only
+  MAX_ALERTS_PER_RUN  Maximum alerts posted per run (default 20); they go out as ONE Slack message
+                      (split only if very long), most urgent first
+  ACCESS_TOKEN        Optional OAuth token (local testing); otherwise the metadata server is used
+"""
+
+import datetime as dt
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+# --------------------------------------------------------------------------------------------
+# Metric drivers. Each becomes rows: (window_start, driver, project_id, location, dims..., value)
+#   aligner/reducer: Cloud Monitoring aggregation. Gauges use ALIGN_MEAN (value = average level
+#   in the window, e.g. cores); deltas use ALIGN_SUM (value = total in the window, e.g. bytes).
+#   group: (groupByField, output column)
+# --------------------------------------------------------------------------------------------
+DRIVERS = [
+    {  # vCPUs of running VMs (GCE and GKE Standard nodes) by machine type
+        "driver": "gce_reserved_cores",
+        "metric": "compute.googleapis.com/instance/cpu/reserved_cores",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.zone", "location"),
+                  ("metadata.system_labels.machine_type", "machine_type")],
+    },
+    {  # Same, restricted to GKE nodes (series without the label are dropped by the grouping)
+        "driver": "gke_node_reserved_cores",
+        "metric": "compute.googleapis.com/instance/cpu/reserved_cores",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.zone", "location"),
+                  ("metadata.system_labels.machine_type", "machine_type"),
+                  ('metadata.user_labels."goog-k8s-cluster-name"', "cluster_name")],
+    },
+    {
+        "driver": "k8s_container_request_cores",
+        "metric": "kubernetes.io/container/cpu/request_cores",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.location", "location"),
+                  ("resource.cluster_name", "cluster_name"), ("resource.namespace_name", "namespace")],
+    },
+    {
+        "driver": "k8s_container_request_bytes",
+        "metric": "kubernetes.io/container/memory/request_bytes",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.location", "location"),
+                  ("resource.cluster_name", "cluster_name"), ("resource.namespace_name", "namespace")],
+    },
+    {
+        "driver": "k8s_node_total_cores",
+        "metric": "kubernetes.io/node/cpu/total_cores",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.location", "location"),
+                  ("resource.cluster_name", "cluster_name")],
+    },
+    {
+        "driver": "k8s_node_allocatable_cores",
+        "metric": "kubernetes.io/node/cpu/allocatable_cores",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.location", "location"),
+                  ("resource.cluster_name", "cluster_name")],
+    },
+    {
+        "driver": "k8s_node_total_bytes",
+        "metric": "kubernetes.io/node/memory/total_bytes",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.location", "location"),
+                  ("resource.cluster_name", "cluster_name")],
+    },
+    {
+        "driver": "k8s_node_allocatable_bytes",
+        "metric": "kubernetes.io/node/memory/allocatable_bytes",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.location", "location"),
+                  ("resource.cluster_name", "cluster_name")],
+    },
+    {
+        "driver": "bigtable_node_count",
+        "metric": "bigtable.googleapis.com/cluster/node_count",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.zone", "location"),
+                  ("resource.instance", "resource_id"), ("metric.storage_type", "dim_1")],
+    },
+    {
+        "driver": "bigtable_disk_bytes",
+        "metric": "bigtable.googleapis.com/disk/bytes_used",
+        "aligner": "ALIGN_MEAN", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.zone", "location"),
+                  ("resource.instance", "resource_id"), ("metric.storage_type", "dim_1")],
+    },
+    {
+        "driver": "pubsub_topic_byte_cost",
+        "metric": "pubsub.googleapis.com/topic/byte_cost",
+        "aligner": "ALIGN_SUM", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.topic_id", "resource_id")],
+    },
+    {
+        "driver": "pubsub_subscription_byte_cost",
+        "metric": "pubsub.googleapis.com/subscription/byte_cost",
+        "aligner": "ALIGN_SUM", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.subscription_id", "resource_id")],
+    },
+    {  # VM egress by destination type (EXTERNAL = internet, CLOUD = other zones/regions, ...)
+        "driver": "vm_egress_bytes",
+        "metric": "networking.googleapis.com/vm_flow/egress_bytes_count",
+        "aligner": "ALIGN_SUM", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.zone", "location"),
+                  ("metric.remote_location_type", "dim_1"), ("metric.remote_zone", "dim_2")],
+    },
+    {
+        "driver": "nat_sent_bytes",
+        "metric": "router.googleapis.com/nat/sent_bytes_count",
+        "aligner": "ALIGN_SUM", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.region", "location"),
+                  ("resource.gateway_name", "resource_id")],
+    },
+    {
+        "driver": "nat_received_bytes",
+        "metric": "router.googleapis.com/nat/received_bytes_count",
+        "aligner": "ALIGN_SUM", "reducer": "REDUCE_SUM",
+        "group": [("resource.project_id", "project_id"), ("resource.region", "location"),
+                  ("resource.gateway_name", "resource_id")],
+    },
+]
+
+COLUMNS = ["project_id", "location", "machine_type", "cluster_name", "namespace", "resource_id", "dim_1", "dim_2"]
+SCHEMA = (
+    [{"name": "window_start", "type": "TIMESTAMP", "mode": "REQUIRED"},
+     {"name": "window_seconds", "type": "INT64", "mode": "REQUIRED"},
+     {"name": "driver", "type": "STRING", "mode": "REQUIRED"}]
+    + [{"name": c, "type": "STRING"} for c in COLUMNS]
+    + [{"name": "value", "type": "FLOAT64"},
+       {"name": "collected_at", "type": "TIMESTAMP", "mode": "REQUIRED"},
+       {"name": "run_id", "type": "STRING"}]
+)
+
+
+def env(name, default=None):
+  v = os.environ.get(name, default)
+  if v is None:
+    sys.exit(f"Missing required environment variable {name}")
+  return v
+
+
+def token():
+  if os.environ.get("ACCESS_TOKEN"):
+    return os.environ["ACCESS_TOKEN"]
+  req = urllib.request.Request(
+      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+      headers={"Metadata-Flavor": "Google"})
+  with urllib.request.urlopen(req, timeout=10) as r:
+    return json.load(r)["access_token"]
+
+
+def http(method, url, tok, body=None, headers=None, retries=3):
+  hdrs = {"Authorization": f"Bearer {tok}"}
+  hdrs.update(headers or {})
+  for attempt in range(retries):
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    try:
+      with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+      msg = e.read().decode("utf-8", "replace")[:500]
+      if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+        time.sleep(2 ** attempt)
+        continue
+      raise RuntimeError(f"HTTP {e.code} {method} {url.split('?')[0]}: {msg}") from e
+  return {}
+
+
+def rfc3339(t):
+  return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def field(series, path):
+  """Reads a groupBy field (e.g. resource.zone, metadata.user_labels."k") from a series."""
+  if path.startswith("resource."):
+    return series.get("resource", {}).get("labels", {}).get(path[len("resource."):])
+  if path.startswith("metric."):
+    return (series.get("metric", {}).get("labels") or {}).get(path[len("metric."):])
+  if path.startswith("metadata.system_labels."):
+    return ((series.get("metadata") or {}).get("systemLabels") or {}).get(path.split(".", 2)[2])
+  if path.startswith("metadata.user_labels."):
+    key = path.split(".", 2)[2].strip('"')
+    return ((series.get("metadata") or {}).get("userLabels") or {}).get(key)
+  return None
+
+
+def collect_driver(d, metrics_project, start, end, align_s, tok, run_id, collected_at):
+  params = [("filter", f'metric.type = "{d["metric"]}"'),
+            ("interval.startTime", rfc3339(start)), ("interval.endTime", rfc3339(end)),
+            ("aggregation.alignmentPeriod", f"{align_s}s"),
+            ("aggregation.perSeriesAligner", d["aligner"]),
+            ("aggregation.crossSeriesReducer", d["reducer"]),
+            ("pageSize", "1000")]
+  params += [("aggregation.groupByFields", g) for g, _ in d["group"]]
+  rows, page = [], None
+  while True:
+    q = params + ([("pageToken", page)] if page else [])
+    url = f"https://monitoring.googleapis.com/v3/projects/{metrics_project}/timeSeries?" + urllib.parse.urlencode(q)
+    resp = http("GET", url, tok)
+    for s in resp.get("timeSeries", []):
+      dims = {col: field(s, g) for g, col in d["group"]}
+      for p in s.get("points", []):
+        p_end = dt.datetime.strptime(p["interval"]["endTime"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc)
+        w_start = p_end - dt.timedelta(seconds=align_s)
+        if w_start < start:
+          continue
+        v = p["value"]
+        val = float(v.get("doubleValue", v.get("int64Value", 0)))
+        row = {"window_start": rfc3339(w_start), "window_seconds": align_s, "driver": d["driver"],
+               "value": val, "collected_at": collected_at, "run_id": run_id}
+        row.update({c: dims.get(c) for c in COLUMNS})
+        rows.append(row)
+    page = resp.get("nextPageToken")
+    if not page:
+      return rows
+
+
+def load_rows(rows, project, dataset, table, location, ttl_days, tok):
+  meta = {"configuration": {"load": {
+      "destinationTable": {"projectId": project, "datasetId": dataset, "tableId": table},
+      "sourceFormat": "NEWLINE_DELIMITED_JSON",
+      "writeDisposition": "WRITE_APPEND", "createDisposition": "CREATE_IF_NEEDED",
+      "schema": {"fields": SCHEMA},
+      "timePartitioning": {"type": "DAY", "field": "window_start",
+                           "expirationMs": str(int(ttl_days) * 86400000)},
+      "clustering": {"fields": ["driver", "project_id"]},
+  }}, "jobReference": {"projectId": project, "location": location}}
+  boundary = uuid.uuid4().hex
+  data = "\n".join(json.dumps(r) for r in rows)
+  body = (f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{json.dumps(meta)}\r\n"
+          f"--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n{data}\r\n--{boundary}--").encode()
+  job = http("POST", f"https://bigquery.googleapis.com/upload/bigquery/v2/projects/{project}/jobs?uploadType=multipart",
+             tok, body, {"Content-Type": f"multipart/related; boundary={boundary}"})
+  ref = job["jobReference"]
+  for _ in range(60):
+    st = http("GET", f"https://bigquery.googleapis.com/bigquery/v2/projects/{project}/jobs/{ref['jobId']}?location={ref.get('location', location)}", tok)
+    if st["status"]["state"] == "DONE":
+      if st["status"].get("errorResult"):
+        raise RuntimeError(f"Load job failed: {st['status']}")
+      return st.get("statistics", {}).get("load", {}).get("outputRows")
+    time.sleep(2)
+  raise RuntimeError("Load job did not finish in time")
+
+
+def bq_query(sql, project, location, tok, timeout_s=180):
+  """Runs a query/script and waits for it; returns the rows (list of lists of strings)."""
+  body = json.dumps({"query": sql, "useLegacySql": False, "location": location, "timeoutMs": 60000}).encode()
+  res = http("POST", f"https://bigquery.googleapis.com/bigquery/v2/projects/{project}/queries", tok, body,
+             {"Content-Type": "application/json"})
+  t0 = time.time()
+  while not res.get("jobComplete") and time.time() - t0 < timeout_s:
+    ref = res["jobReference"]
+    res = http("GET", f"https://bigquery.googleapis.com/bigquery/v2/projects/{project}/queries/{ref['jobId']}"
+               f"?location={ref.get('location', location)}&timeoutMs=30000", tok)
+  if not res.get("jobComplete"):
+    raise RuntimeError("query did not finish in time")
+  return [[c.get("v") for c in r["f"]] for r in res.get("rows", [])]
+
+
+def slack_webhook(secret, tok):
+  if not secret:
+    return None
+  name = secret if "/versions/" in secret else f"{secret}/versions/latest"
+  try:
+    resp = http("GET", f"https://secretmanager.googleapis.com/v1/{name}:access", tok, retries=1)
+  except RuntimeError as e:  # no version yet / no access: record alerts without posting
+    print(json.dumps({"severity": "WARNING", "message": f"Slack webhook secret not readable: {e}"}))
+    return None
+  import base64
+  url = base64.b64decode(resp["payload"]["data"]).decode().strip()
+  return url if url.startswith("https://") else None
+
+
+def post_slack(url, text):
+  req = urllib.request.Request(url, data=json.dumps({"text": text}).encode(),
+                               headers={"Content-Type": "application/json"}, method="POST")
+  try:
+    with urllib.request.urlopen(req, timeout=20) as r:
+      return "SENT" if r.status == 200 else f"ERROR: HTTP {r.status}"
+  except urllib.error.HTTPError as e:
+    return f"ERROR: HTTP {e.code} {e.read().decode('utf-8', 'replace')[:100]}"
+  except urllib.error.URLError as e:
+    return f"ERROR: {e.reason}"
+
+
+def run_alerts(project, dataset, location, tok):
+  proc = env("ALERT_PROCEDURE", f"{project}.{dataset}.sp_rt_evaluate_alerts")
+  limit = int(env("MAX_ALERTS_PER_RUN", "20"))
+  bq_query(f"CALL `{proc}`()", project, location, tok)
+  events = f"`{project}.{dataset}.rt_alert_events`"
+  pending = bq_query(
+      f"SELECT alert_id, rule, message, FORMAT_TIMESTAMP('%H:%M UTC', window_end) FROM {events} "
+      f"WHERE notified_at IS NULL AND detected_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY) "
+      f"ORDER BY IF(severity = 'HIGH', 0, 1), IF(STARTS_WITH(rule, 'UNCOVERED'), 0, 1), detected_at LIMIT {limit}",
+      project, location, tok)
+  if not pending:
+    return {"new_alerts": 0}
+  url = slack_webhook(env("SLACK_WEBHOOK_SECRET", ""), tok)
+  statuses = {}
+  # One Slack message per run (split only if it would exceed Slack's ~4,000-character guidance),
+  # most urgent first, to limit pings in the on-call channel.
+  chunks, current, size = [], [], 0
+  for row in pending:
+    if current and size + len(row[2]) > 3500:
+      chunks.append(current)
+      current, size = [], 0
+    current.append(row)
+    size += len(row[2]) + 10
+  if current:
+    chunks.append(current)
+  for i, chunk in enumerate(chunks):
+    n = len(pending)
+    header = (f":bell: *{n} new cost alert{'s' if n > 1 else ''}* (data through {chunk[0][3]})"
+              + (f" - part {i + 1}/{len(chunks)}" if len(chunks) > 1 else ""))
+    text = header + "\n\n" + "\n\n".join(m for _a, _r, m, _w in chunk) if n > 1 else chunk[0][2]
+    status = post_slack(url, text) if url else "NO_WEBHOOK"
+    for alert_id, _r, _m, _w in chunk:
+      statuses[alert_id] = status
+  cases = " ".join("WHEN '%s' THEN '%s'" % (a, st.replace("'", "").replace("\\", "")[:200]) for a, st in statuses.items())
+  ids = ", ".join("'%s'" % a for a in statuses)
+  bq_query(f"UPDATE {events} SET notified_at = CURRENT_TIMESTAMP(), notify_status = CASE alert_id {cases} END "
+           f"WHERE alert_id IN ({ids}) AND detected_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 DAY)",
+           project, location, tok)
+  return {"new_alerts": len(pending), "rules": [p[1] for p in pending],
+          "sent": sum(1 for v in statuses.values() if v == "SENT"), "statuses": sorted(set(statuses.values()))}
+
+
+def main():
+  project = env("BQ_PROJECT_ID")
+  dataset = env("BQ_DATASET_ID")
+  table = env("BQ_TABLE_ID", "rt_metric_samples")
+  location = env("BQ_LOCATION", "US")
+  metrics_projects = [p.strip() for p in env("METRICS_PROJECTS", project).split(",") if p.strip()]
+  align_s = int(env("ALIGN_SECONDS", "300"))
+  lookback = int(env("LOOKBACK_MINUTES", "45"))
+  settle = int(env("SETTLE_MINUTES", "4"))
+  disabled = {x.strip() for x in env("DISABLED_DRIVERS", "").split(",") if x.strip()}
+  dry = env("DRY_RUN", "false").lower() == "true"
+
+  now = dt.datetime.now(dt.timezone.utc)
+  end_epoch = int((now - dt.timedelta(minutes=settle)).timestamp()) // align_s * align_s
+  end = dt.datetime.fromtimestamp(end_epoch, dt.timezone.utc)
+  start = end - dt.timedelta(minutes=lookback)
+  run_id = uuid.uuid4().hex[:12]
+  collected_at = rfc3339(now)
+  tok = token()
+
+  rows, summary, errors = [], {}, []
+  for mp in metrics_projects:
+    for d in DRIVERS:
+      if d["driver"] in disabled:
+        continue
+      try:
+        r = collect_driver(d, mp, start, end, align_s, tok, run_id, collected_at)
+        rows += r
+        summary[d["driver"]] = summary.get(d["driver"], 0) + len(r)
+      except RuntimeError as e:  # one failing metric must not stop the others
+        errors.append(f"{mp}/{d['driver']}: {e}")
+
+  loaded = None
+  if rows and not dry:
+    loaded = load_rows(rows, project, dataset, table, location, env("SAMPLE_TTL_DAYS", "35"), tok)
+  if dry:
+    for r in rows[:50]:
+      print(json.dumps(r))
+  snapshot = None
+  snap_proc = env("SNAPSHOT_PROCEDURE", f"{project}.{dataset}.sp_rt_snapshot_hourly")
+  if not dry and snap_proc.lower() != "none":
+    try:
+      bq_query(f"CALL `{snap_proc}`()", project, location, tok)
+      snapshot = "ok"
+    except RuntimeError as e:
+      errors.append(f"snapshot: {e}")
+  alerts = None
+  if not dry and env("ALERTS_ENABLED", "false").lower() == "true":
+    try:
+      alerts = run_alerts(project, dataset, location, tok)
+    except RuntimeError as e:
+      errors.append(f"alerts: {e}")
+  print(json.dumps({"severity": "ERROR" if errors else "INFO", "message": "rt collector run",
+                    "run_id": run_id, "window_start": rfc3339(start), "window_end": rfc3339(end),
+                    "rows": len(rows), "loaded": loaded, "by_driver": summary, "snapshot": snapshot, "alerts": alerts,
+                    "errors": errors}))
+  # Partial failures (e.g. a metric type with no data / no permission) are logged, not fatal.
+  return 0 if rows or not errors else 1
+
+
+if __name__ == "__main__":
+  sys.exit(main())

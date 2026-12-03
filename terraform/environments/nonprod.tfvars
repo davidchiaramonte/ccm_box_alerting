@@ -23,3 +23,8 @@ smtp_user                = "admin@dchiaramonte.altostrat.com"
 raw_billing_project_id   = "dsc-sandbox-474521"
 raw_billing_dataset_name = "billing_exports"
 raw_billing_table_name   = "gcp_billing_export_v1_018F4B_B3B47C_3ECC2B"
+
+# Real-time cost (latency track) - sandbox test of the Cost Nowcast POC
+enable_realtime_cost      = true
+realtime_metrics_projects = ["dsc-sandbox-474521"]
+enable_realtime_alerts    = true   # Slack webhook: add a version to secret ccm-rt-slack-webhook-np

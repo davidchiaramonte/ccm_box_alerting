@@ -1,32 +1,37 @@
-###################################
-# NON-PRODUCTION ENVIRONMENT VARS #
-###################################
+###################################################################
+# EXAMPLE ENVIRONMENT VARS (template) - copy and fill in your values
+###################################################################
 
-project_id             = "test-ccm-toolkit-alert"
+project_id             = "<your-alerting-project-id>"
 environment            = "at"
-deletion_protection    = false # Enabled false for development agility (allows destroy)
-enable_dataform_repo   = true  # Flipped to true by default to automate repository bootstrapping natively
+deletion_protection    = false # false = allows terraform destroy (development)
+enable_dataform_repo   = true  # true = bootstrap the Dataform repository from Terraform
 
-# Core email routing overrides for testing (Crutchfielda domain contexts)
-cc_emails              = "finops-alert-response-team@crutchfielda.altostrat.com" # Distribution list Group
-smtp_user              = "noreply@crutchfielda.altostrat.com"                     # Dedicated alert sender mailbox
+# Email routing
+cc_emails              = "<finops-alerts-group@your-domain.com>" # Distribution list CC'd on all alerts
+smtp_user              = "<alerts-sender@your-domain.com>"       # Dedicated alert sender mailbox
 
-# Cross-Project Data Sources
-raw_billing_project_id = "gcp-billing-crutchfielda"
-raw_billing_dataset_name = "gcp_billing"
-raw_billing_table_name   = "gcp_billing_export_v1_01B9FC_E7CAF7_A48E6B"
+# Cross-project billing export
+raw_billing_project_id   = "<billing-export-project-id>"
+raw_billing_dataset_name = "<billing_export_dataset>"
+raw_billing_table_name   = "gcp_billing_export_v1_XXXXXX_XXXXXX_XXXXXX"
 
 # ============================================================================
-# [PLAN B]: USER CONFIRMED GIT REMOTE MIRROR CONFIGURATIONS (SSH)
+# Dataform Git remote (SSH)
 # ============================================================================
-dataform_git_remote_url      = "git@github.com:ajcrutch/ccm-toolkit-dataform-remote.git"
-dataform_git_default_branch  = "toolkit-alert"
+dataform_git_remote_url      = "git@github.com:<org>/<ccm-dataform-repo>.git"
+dataform_git_default_branch  = "main"
 
-# Verbatim confirmed github.com public host key to pass strict ActAs verification checks
+# github.com public host key (used for strict host verification)
 dataform_git_host_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 
 dataform_workspace_name      = "ccm-toolkit-alert"
 
 # Gemini / recommendations
-gemini_thinking_budget   = 128   # Caps Gemini 3.x thinking tokens so alert text is not truncated (-1 = dynamic)
+gemini_thinking_budget           = 128   # Caps Gemini 3.x thinking tokens so alert text is not truncated (-1 = dynamic)
 enable_recommendations_in_alerts = false # true = add active Recommender recommendations to the alert prompt (needs CCM enable_recommendations)
+
+# Real-time cost + alerts (optional, see realtime_cost/README.md)
+# enable_realtime_cost      = true
+# realtime_metrics_projects = ["<metrics-scope-project>"]
+# enable_realtime_alerts    = true

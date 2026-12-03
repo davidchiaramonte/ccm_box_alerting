@@ -28,3 +28,8 @@ dataform_git_host_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0
 # Gemini / recommendations
 gemini_thinking_budget   = 128   # Caps Gemini 3.x thinking tokens so alert text is not truncated (-1 = dynamic)
 enable_recommendations_in_alerts = false # true = add active Recommender recommendations to the alert prompt (needs CCM enable_recommendations)
+
+# Real-time cost (latency track, optional). See realtime_cost/README.md.
+# enable_realtime_cost      = true
+# realtime_metrics_projects = ["<metrics-scope-project>"]   # or a list of projects
+# enable_realtime_alerts    = true   # then add the Slack webhook URL to secret ccm-rt-slack-webhook-<env>

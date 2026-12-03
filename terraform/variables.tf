@@ -187,3 +187,55 @@ variable "instance_id" {
   type        = string
   default     = ""
 }
+
+#############################################
+# REAL-TIME COST (LATENCY TRACK) - OPTIONAL #
+#############################################
+
+variable "enable_realtime_cost" {
+  description = "Provision the real-time (5-minute) cost collector, dataset and views. See realtime_cost/README.md."
+  type        = bool
+  default     = false
+}
+
+variable "realtime_dataset_id" {
+  description = "BigQuery dataset for the real-time cost objects"
+  type        = string
+  default     = "realtime_cost"
+}
+
+variable "realtime_metrics_projects" {
+  description = "Projects the collector reads Cloud Monitoring metrics from. A metrics-scope (scoping) project returns all projects in its scope. Empty = project_id only."
+  type        = list(string)
+  default     = []
+}
+
+variable "realtime_collector_schedule" {
+  description = "Cron schedule (UTC) for the real-time collector"
+  type        = string
+  default     = "*/5 * * * *"
+}
+
+variable "realtime_collector_image_name" {
+  description = "Container image name for the real-time collector"
+  type        = string
+  default     = "ccm-rt-cost-collector"
+}
+
+variable "realtime_sample_ttl_days" {
+  description = "Partition expiration (days) for rt_metric_samples"
+  type        = number
+  default     = 35
+}
+
+variable "enable_realtime_alerts" {
+  description = "Evaluate real-time alert rules after each collector run and post new alerts to Slack (needs enable_realtime_cost)"
+  type        = bool
+  default     = false
+}
+
+variable "realtime_owner_mapping_table" {
+  description = "project.dataset.table with project_id, owner_email, department_name used in alerts. Empty = anomaly_detection.project_owner_mapping"
+  type        = string
+  default     = ""
+}

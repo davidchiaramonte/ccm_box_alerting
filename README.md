@@ -26,3 +26,9 @@ Set `enable_recommendations_in_alerts = true` to add the project's active Google
 
 Prerequisites: the CCM toolkit must run with `enable_recommendations = true` and a Recommender BigQuery export, which creates `vw_active_recommendations` in the billing dataset.
 
+
+## Optional: Real-time cost (5-minute estimates)
+
+Set `enable_realtime_cost = true` to deploy a Cloud Run job (every 5 minutes) that turns Cloud Monitoring usage metrics into cost estimates priced from your own billing export. It covers GCE, GKE (including a namespace split), Bigtable, Pub/Sub, VM egress and Cloud NAT, and carries all other spend at its recent run rate.
+
+Outputs land in the `realtime_cost` dataset: `rt_cost_5min_project_sku`, `rt_cost_5min_namespace` and `vw_rt_cost_hourly`. The `uncovered_on_demand_cost` column is a near-real-time signal for spend-based CUD purchases. See [realtime_cost/README.md](realtime_cost/README.md) for setup, permissions and caveats.
