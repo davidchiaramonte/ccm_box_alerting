@@ -90,7 +90,7 @@ After every load, the collector calls `sp_rt_evaluate_alerts()`. That procedure 
 
 **One message per run:** all new alerts from a run go out as a single Slack message, most urgent first (uncovered on-demand, then HIGH severity). Long batches are split at about 3,500 characters.
 
-**Rules compare estimated net cost**, so fully credited SKUs (free tiers) don't alert. Thresholds are in the one-row table `rt_alert_settings`; change them with `UPDATE`.
+**Rules compare estimated net cost**, so fully credited SKUs (free tiers) don't alert. Estimated net cost here is gross + **all** credits, learned from the raw export at hourly grain. It is not the CCM toolkit's `total_net_cost` (which includes only some credit types), so totals differ; align the two once one definition is settled. Thresholds are in the one-row table `rt_alert_settings`; change them with `UPDATE`.
 
 **Slack setup:** create an incoming webhook for the channel, then store it as a version of the secret:
 
