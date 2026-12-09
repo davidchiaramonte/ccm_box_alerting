@@ -55,6 +55,13 @@ variable "gemini_max_output_tokens" {
   default     = 1000
 }
 
+variable "daily_alert_schedule" {
+  description = "BigQuery Data Transfer schedule (UTC) for the daily anomaly alert, e.g. \"every day 12:00\". It must run after the CCM pipeline (default 03:00 local; 10:00-11:00 UTC for Pacific time). Set to null when the CCM pipeline calls anomaly_detection.sp_run_daily_alerting via post_pipeline_procedures, so alerts run right after each pipeline run instead."
+  type        = string
+  default     = "every day 12:00"
+  nullable    = true
+}
+
 variable "enable_recommendations_in_alerts" {
   description = "Include each project's active Google Cloud Recommender recommendations in the Gemini alert prompt. Requires the CCM toolkit to run with enable_recommendations = true (creates vw_active_recommendations in the billing dataset)."
   type        = bool

@@ -35,11 +35,15 @@ resource "google_bigquery_data_transfer_config" "train_arima_model" {
   ]
 }
 
+# Daily alert trigger on a fixed schedule (UTC). Optional: set daily_alert_schedule = null when the CCM
+# pipeline calls anomaly_detection.sp_run_daily_alerting through its post_pipeline_procedures setting,
+# so alerts run right after fresh data lands instead of at a fixed time.
 resource "google_bigquery_data_transfer_config" "call_anomaly_alerting_function" {
+  count                  = var.daily_alert_schedule == null ? 0 : 1
   project                = local.project_id
   display_name           = "CCM Core - Daily Anomaly Alerting Function Trigger"
   data_source_id         = "scheduled_query"
-  schedule               = "every day 04:00" # Active daily trigger
+  schedule               = var.daily_alert_schedule
 
   service_account_name = google_service_account.scheduler.email
 
@@ -59,4 +63,9 @@ resource "google_bigquery_data_transfer_config" "call_anomaly_alerting_function"
     google_project_iam_member.scheduler_roles,
     time_sleep.wait_for_iam
   ]
+}
+
+moved {
+  from = google_bigquery_data_transfer_config.call_anomaly_alerting_function
+  to   = google_bigquery_data_transfer_config.call_anomaly_alerting_function[0]
 }

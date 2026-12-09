@@ -28,3 +28,9 @@ raw_billing_table_name   = "gcp_billing_export_v1_018F4B_B3B47C_3ECC2B"
 enable_realtime_cost      = false  # set true to redeploy the sandbox test
 realtime_metrics_projects = ["dsc-sandbox-474521"]
 enable_realtime_alerts    = false  # Slack webhook: add a version to secret ccm-rt-slack-webhook-np
+
+# Daily anomaly alert timing (UTC). It must run after the CCM pipeline (default 03:00 local = 10:00-11:00 UTC for
+# Pacific time). Preferred: have the CCM pipeline call it as soon as it finishes by setting, in the CCM tfvars,
+#   post_pipeline_procedures = ["<project>.anomaly_detection.sp_run_daily_alerting"]
+# and then set daily_alert_schedule = null here.
+daily_alert_schedule = null  # Box setup: the CCM pipeline calls sp_run_daily_alerting (post_pipeline_procedures)

@@ -35,3 +35,9 @@ enable_recommendations_in_alerts = false # true = add active Recommender recomme
 # enable_realtime_cost      = true
 # realtime_metrics_projects = ["<metrics-scope-project>"]
 # enable_realtime_alerts    = true
+
+# Daily anomaly alert timing (UTC). It must run after the CCM pipeline (default 03:00 local = 10:00-11:00 UTC for
+# Pacific time). Preferred: have the CCM pipeline call it as soon as it finishes by setting, in the CCM tfvars,
+#   post_pipeline_procedures = ["<project>.anomaly_detection.sp_run_daily_alerting"]
+# and then set daily_alert_schedule = null here.
+# daily_alert_schedule = "every day 12:00"

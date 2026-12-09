@@ -145,3 +145,38 @@ resource "google_bigquery_routine" "sp_generate_ai_recommendation_prompt" {
 
   depends_on = [module.bigquery_infra]
 }
+
+# Wrapper procedure for the daily alert: the same SQL as the daily scheduled query, callable by the CCM
+# pipeline right after it finishes (CCM setting post_pipeline_procedures = ["<project>.anomaly_detection.sp_run_daily_alerting"]).
+# Then set daily_alert_schedule = null so alerts are not also sent on a fixed schedule.
+resource "google_bigquery_routine" "sp_run_daily_alerting" {
+  project      = local.project_id
+  dataset_id   = local.dataset_configs.anomaly_detection.dataset_id
+  routine_id   = "sp_run_daily_alerting"
+  routine_type = "PROCEDURE"
+  language     = "SQL"
+  description  = "Runs the daily anomaly alerting (unalerted anomalies -> remote function -> Cloud Run). Called by the CCM pipeline's post_pipeline_procedures hook or by the daily scheduled query."
+  definition_body = templatefile("${path.module}/sql/anomaly_detection/bqdt_call_anomaly_alerting_function.sql", {
+    vw_unalerted_anomalies    = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.vw_unalerted_anomalies"
+    sp_anomaly_alert_function = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.sp_anomaly_alert_function"
+    project_owner_mapping     = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.project_owner_mapping"
+  })
+
+  depends_on = [
+    google_bigquery_table.vw_unalerted_anomalies,
+    google_bigquery_routine.sp_anomaly_alert_function,
+    google_bigquery_table.project_owner_mapping,
+  ]
+}
+
+# The CCM Dataform service account runs sp_run_daily_alerting when it is called from the CCM pipeline:
+# it needs to read anomaly_detection (views, model, alert log, owner mapping). Connection use is granted in
+# bigquery_connection.tf.
+resource "google_bigquery_dataset_iam_member" "dataform_reads_anomaly_detection" {
+  project    = local.project_id
+  dataset_id = local.dataset_configs.anomaly_detection.dataset_id
+  role       = "roles/bigquery.dataViewer"
+  member     = "serviceAccount:${local.dataform_sa_email}"
+
+  depends_on = [module.bigquery_infra]
+}
