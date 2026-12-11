@@ -39,6 +39,7 @@ resource "null_resource" "cloud_build_image" {
     main_md5        = filemd5("${path.module}/../app/main.py")
     email_alert_md5 = filemd5("${path.module}/../app/email_alert.py")
     dispatcher_md5  = filemd5("${path.module}/../app/smtp_dispatcher.py") # Added to track dispatcher edits
+    slack_md5       = filemd5("${path.module}/../app/slack_notify.py")
     req_md5         = filemd5("${path.module}/../app/requirements.txt")
     dockerfile_md5  = filemd5("${path.module}/../Dockerfile")
     

@@ -367,7 +367,31 @@ resource "google_cloud_run_v2_job" "rt_collector" {
         }
         env {
           name  = "SLACK_WEBHOOK_SECRET"
-          value = local.rt_alerts_enabled == 1 ? google_secret_manager_secret.rt_slack_webhook[0].id : ""
+          value = local.rt_alerts_enabled == 1 && contains(var.realtime_alert_channels, "slack_channel") ? google_secret_manager_secret.rt_slack_webhook[0].id : ""
+        }
+        env {
+          name  = "ALERT_CHANNELS"
+          value = join(",", var.realtime_alert_channels)
+        }
+        env {
+          name  = "NOTIFY_INTERVAL_MINUTES"
+          value = tostring(var.realtime_notify_interval_minutes)
+        }
+        env {
+          name  = "SLACK_BOT_TOKEN_SECRET"
+          value = local.rt_slack_dm ? google_secret_manager_secret.slack_bot_token[0].id : ""
+        }
+        env {
+          name  = "EMAIL_PUBSUB_TOPIC"
+          value = local.rt_email ? google_pubsub_topic.anomalies.id : ""
+        }
+        env {
+          name  = "SMTP_USER"
+          value = var.smtp_user
+        }
+        env {
+          name  = "CC_EMAILS"
+          value = var.cc_emails
         }
         env {
           # Forces a new job revision when the image is rebuilt under the same tag

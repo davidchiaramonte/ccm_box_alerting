@@ -71,9 +71,9 @@ realtime_metrics_projects = ["my-metrics-scope-project"]   # or a list of projec
 - The collector costs a few cents a day: one short Cloud Run job execution every 5 minutes and free BigQuery load jobs. Cloud Monitoring read API calls are free within quota.
 - The hourly reference refresh scans about 9 days of the billing export each run. Check its bytes processed.
 
-## Alerts to Slack (`enable_realtime_alerts`)
+## Alerts (`enable_realtime_alerts`)
 
-After every load, the collector calls `sp_rt_evaluate_alerts()`. That procedure appends new alerts to `rt_alert_events`, and the collector posts them to **one Slack channel** through an incoming webhook. The table is also the API for any other consumer.
+After every load, the collector calls `sp_rt_evaluate_alerts()`. That procedure appends new alerts to `rt_alert_events`. The collector then notifies on the channels in `realtime_alert_channels` (`slack_channel`, `slack_dm`, `email`; see the main README), at most once per `realtime_notify_interval_minutes`. The table is also the API for any other consumer.
 
 | Rule | Fires when | Repeats |
 | :--- | :--- | :--- |
@@ -88,18 +88,18 @@ After every load, the collector calls `sp_rt_evaluate_alerts()`. That procedure 
 - Compute Engine / GKE alerts add the top 3 namespaces by change against the same hour yesterday. Workload namespaces come first; GKE buckets (`kube:*`, `kube-system`, `gmp-*`, `gke-*`) are only listed when one of them is the biggest change.
 - Uncovered alerts add how long it has lasted, the top projects, and a **suggested extra commitment** (vCPU + GiB) for the FinOps on-caller. The workflow: confirm with the owner that the usage is sustained, then increase CUDs.
 
-**One message per run:** all new alerts from a run go out as a single Slack message, most urgent first (uncovered on-demand, then HIGH severity). Long batches are split at about 3,500 characters.
+**Combined notifications, configurable cadence:** rules run every collector run (`realtime_collector_schedule`, default every 5 minutes), but notifications go out at most once per `realtime_notify_interval_minutes` (default 60; 0 = every run). Everything not yet notified is sent together, most urgent first (uncovered on-demand, then HIGH severity): **one** FinOps channel post, **one** direct message per owner (`slack_dm`), and **one** email per owner (`email`, sent through the alerting service's SMTP sender). Long batches are split at about 3,500 characters.
 
 **Rules compare estimated net cost**, so fully credited SKUs (free tiers) don't alert. Estimated net cost here is gross + **all** credits, learned from the raw export at hourly grain. It is not the CCM toolkit's `total_net_cost` (which includes only some credit types), so totals differ; align the two once one definition is settled. Thresholds are in the one-row table `rt_alert_settings`; change them with `UPDATE`.
 
-**Slack setup:** create an incoming webhook for the channel, then store it as a version of the secret:
+**Slack setup:** for the FinOps channel, create an incoming webhook and store it as a version of the secret below. For owner DMs, set up the Slack app bot token as described in the main README (secret `ccm-slack-bot-token-<env>`).
 
 ```bash
 printf '%s' 'https://hooks.slack.com/services/...' | \
   gcloud secrets versions add ccm-rt-slack-webhook-<env> --project <project> --data-file=-
 ```
 
-Without a webhook, alerts are still recorded, with `notify_status = 'NO_WEBHOOK'`.
+Without a webhook or bot token, alerts are still recorded; `notify_status` shows the outcome per channel, e.g. `slack_dm:NO_TOKEN; slack_channel:NO_WEBHOOK`.
 
 **Tuning query** (alert volume by rule over the last 7 days):
 

@@ -34,3 +34,10 @@ enable_realtime_alerts    = false  # Slack webhook: add a version to secret ccm-
 #   post_pipeline_procedures = ["<project>.anomaly_detection.sp_run_daily_alerting"]
 # and then set daily_alert_schedule = null here.
 daily_alert_schedule = null  # Box setup: the CCM pipeline calls sp_run_daily_alerting (post_pipeline_procedures)
+
+# Alert channels: any of "email" (owner + cc_emails via SMTP), "slack_dm" (owner direct message from the Slack app,
+# bot token in secret ccm-slack-bot-token-<env>), "slack_channel" (FinOps channel via incoming webhook: daily uses
+# ccm-daily-slack-webhook-<env>, real-time uses ccm-rt-slack-webhook-<env>, so they can be different channels).
+daily_alert_channels    = ["email", "slack_dm", "slack_channel"]  # sandbox: all channels enabled for testing
+# realtime_alert_channels          = ["slack_dm", "slack_channel"]
+# realtime_notify_interval_minutes = 60   # combined real-time notifications at most once an hour

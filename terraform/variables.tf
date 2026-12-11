@@ -55,6 +55,36 @@ variable "gemini_max_output_tokens" {
   default     = 1000
 }
 
+variable "daily_alert_channels" {
+  description = "Where daily anomaly alerts go. Any of: \"email\" (owner + cc_emails via SMTP, one email per anomaly), \"slack_dm\" (direct message to the owner from the Slack app, combined per owner per run), \"slack_channel\" (FinOps channel via incoming webhook, one combined post per run)."
+  type        = list(string)
+  default     = ["email"]
+  validation {
+    condition     = alltrue([for c in var.daily_alert_channels : contains(["email", "slack_dm", "slack_channel"], c)])
+    error_message = "daily_alert_channels values must be \"email\", \"slack_dm\" or \"slack_channel\"."
+  }
+}
+
+variable "realtime_alert_channels" {
+  description = "Where real-time alerts go (needs enable_realtime_alerts). Any of: \"slack_channel\" (FinOps channel via incoming webhook), \"slack_dm\" (direct message to the owner from the Slack app), \"email\" (owner + cc_emails via the alerting service's SMTP sender). Each notification is ONE combined message per destination."
+  type        = list(string)
+  default     = ["slack_channel"]
+  validation {
+    condition     = alltrue([for c in var.realtime_alert_channels : contains(["email", "slack_dm", "slack_channel"], c)])
+    error_message = "realtime_alert_channels values must be \"email\", \"slack_dm\" or \"slack_channel\"."
+  }
+}
+
+variable "realtime_notify_interval_minutes" {
+  description = "Send real-time notifications at most once per this many minutes. Rules are still evaluated every collector run (realtime_collector_schedule); alerts accumulate and go out together as one combined message per destination. 0 = every run."
+  type        = number
+  default     = 60
+  validation {
+    condition     = var.realtime_notify_interval_minutes >= 0
+    error_message = "realtime_notify_interval_minutes must be 0 or more."
+  }
+}
+
 variable "daily_alert_schedule" {
   description = "BigQuery Data Transfer schedule (UTC) for the daily anomaly alert, e.g. \"every day 12:00\". It must run after the CCM pipeline (default 03:00 local; 10:00-11:00 UTC for Pacific time). Set to null when the CCM pipeline calls anomaly_detection.sp_run_daily_alerting via post_pipeline_procedures, so alerts run right after each pipeline run instead."
   type        = string

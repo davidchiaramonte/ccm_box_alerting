@@ -80,6 +80,20 @@ resource "google_cloud_run_v2_service" "anomaly_alert" {
         value = google_secret_manager_secret.smtp_creds.secret_id
       }
 
+      # Daily alert channels (email / slack_dm / slack_channel) and the Slack secrets they use
+      env {
+        name  = "ALERT_CHANNELS"
+        value = join(",", var.daily_alert_channels)
+      }
+      env {
+        name  = "SLACK_WEBHOOK_SECRET"
+        value = local.daily_slack_channel ? google_secret_manager_secret.daily_slack_webhook[0].id : ""
+      }
+      env {
+        name  = "SLACK_BOT_TOKEN_SECRET"
+        value = local.daily_slack_dm ? google_secret_manager_secret.slack_bot_token[0].id : ""
+      }
+
       resources {
         cpu_idle = true
         limits = {

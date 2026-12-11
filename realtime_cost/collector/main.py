@@ -39,12 +39,23 @@ Environment variables
   DRY_RUN             "true" = print rows instead of loading
   SNAPSHOT_PROCEDURE  Procedure that freezes completed hours (default <BQ_PROJECT_ID>.<BQ_DATASET_ID>.sp_rt_snapshot_hourly;
                       "none" to skip)
-  ALERTS_ENABLED      "true" = after loading, CALL the alert procedure and post new alerts to Slack
+  ALERTS_ENABLED      "true" = after loading, CALL the alert procedure and send new alerts (see ALERT_CHANNELS)
   ALERT_PROCEDURE     Procedure to call (default <BQ_PROJECT_ID>.<BQ_DATASET_ID>.sp_rt_evaluate_alerts)
-  SLACK_WEBHOOK_SECRET  Secret Manager secret holding the Slack incoming-webhook URL
-                      (projects/<p>/secrets/<name>[/versions/<v>]); unset or empty = record only
-  MAX_ALERTS_PER_RUN  Maximum alerts posted per run (default 20); they go out as ONE Slack message
-                      (split only if very long), most urgent first
+  ALERT_CHANNELS      Comma-separated: email, slack_dm, slack_channel (default slack_channel)
+                        slack_channel = FinOps channel (incoming webhook), awareness
+                        slack_dm      = direct message to the project owner (Slack app bot token)
+                        email         = email to the project owner (+ CC_EMAILS) through the alerting
+                                        service's Pub/Sub topic and SMTP sender
+  NOTIFY_INTERVAL_MINUTES  Send notifications at most once per this many minutes (default 60). Rules are
+                      still evaluated every run; alerts accumulate and go out together as ONE combined
+                      message per destination (channel post, one DM / email per owner).
+  SLACK_WEBHOOK_SECRET  Secret holding the FinOps channel incoming-webhook URL
+                      (projects/<p>/secrets/<name>[/versions/<v>]); unset or empty = NO_WEBHOOK
+  SLACK_BOT_TOKEN_SECRET  Secret holding the Slack app bot token (xoxb-...) for owner DMs; unset = NO_TOKEN
+  EMAIL_PUBSUB_TOPIC  projects/<p>/topics/<t> of the alerting service's email topic (for email)
+  SMTP_USER           Sender address for email
+  CC_EMAILS           Extra email recipients (comma-separated)
+  MAX_ALERTS_PER_RUN  Maximum alerts sent per notification (default 100), most urgent first
   ACCESS_TOKEN        Optional OAuth token (local testing); otherwise the metadata server is used
 """
 
@@ -308,72 +319,241 @@ def bq_query(sql, project, location, tok, timeout_s=180):
   return [[c.get("v") for c in r["f"]] for r in res.get("rows", [])]
 
 
-def slack_webhook(secret, tok):
+def read_secret(secret, tok):
+  """Latest (or given) version of a Secret Manager secret, or None if unset / unreadable."""
   if not secret:
     return None
   name = secret if "/versions/" in secret else f"{secret}/versions/latest"
   try:
     resp = http("GET", f"https://secretmanager.googleapis.com/v1/{name}:access", tok, retries=1)
-  except RuntimeError as e:  # no version yet / no access: record alerts without posting
-    print(json.dumps({"severity": "WARNING", "message": f"Slack webhook secret not readable: {e}"}))
+  except RuntimeError as e:  # no version yet / no access: record alerts without sending
+    print(json.dumps({"severity": "WARNING", "message": f"Secret not readable ({secret.split('/')[-1]}): {e}"}))
     return None
   import base64
-  url = base64.b64decode(resp["payload"]["data"]).decode().strip()
-  return url if url.startswith("https://") else None
+  return base64.b64decode(resp["payload"]["data"]).decode().strip() or None
+
+
+# --- Slack helpers (same behavior as app/slack_notify.py; duplicated because this image is one file) ---
+VALID_CHANNELS = ("email", "slack_dm", "slack_channel")
+
+
+def parse_channels(value):
+  out = []
+  for item in (value or "").replace(";", ",").split(","):
+    item = item.strip().lower()
+    if item in VALID_CHANNELS and item not in out:
+      out.append(item)
+  return out
+
+
+def chunk_messages(header, items, limit=3500):
+  """One message per destination; split only if it would exceed Slack's ~4,000-character guidance."""
+  chunks, current, size = [], [], len(header)
+  for item in items:
+    if current and size + len(item) + 2 > limit:
+      chunks.append(current)
+      current, size = [], len(header)
+    current.append(item)
+    size += len(item) + 2
+  if current:
+    chunks.append(current)
+  return [header + (f" (part {i + 1}/{len(chunks)})" if len(chunks) > 1 else "") + "\n\n" + "\n\n".join(c)
+          for i, c in enumerate(chunks)]
+
+
+def _slack_request(req):
+  for attempt in range(3):
+    try:
+      with urllib.request.urlopen(req, timeout=20) as r:
+        return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+      if e.code == 429 and attempt < 2:
+        time.sleep(min(int(e.headers.get("Retry-After", "2")), 30))
+        continue
+      return e.code, e.read().decode("utf-8", "replace")[:200]
+    except urllib.error.URLError as e:
+      return 0, str(e.reason)
+  return 429, "rate limited"
 
 
 def post_slack(url, text):
+  """Incoming webhook post. Returns SENT or ERROR: ..."""
   req = urllib.request.Request(url, data=json.dumps({"text": text}).encode(),
                                headers={"Content-Type": "application/json"}, method="POST")
+  status, body = _slack_request(req)
+  return "SENT" if status == 200 else f"ERROR: HTTP {status} {body[:80]}"
+
+
+class SlackBot:
+  """Owner direct messages through a Slack app bot token (scopes: chat:write, im:write, users:read, users:read.email)."""
+
+  def __init__(self, bot_token):
+    self.bot_token = bot_token
+    self.ids = {}
+
+  def api(self, method, payload=None, query=None):
+    url = "https://slack.com/api/" + method + ("?" + urllib.parse.urlencode(query) if query else "")
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method="POST" if data else "GET",
+                                 headers={"Authorization": f"Bearer {self.bot_token}",
+                                          "Content-Type": "application/json; charset=utf-8"})
+    status, body = _slack_request(req)
+    try:
+      return json.loads(body)
+    except ValueError:
+      return {"ok": False, "error": f"HTTP {status}"}
+
+  def dm(self, email, text):
+    email = email.strip().lower()
+    if email not in self.ids:
+      res = self.api("users.lookupByEmail", query={"email": email})
+      self.ids[email] = res["user"]["id"] if res.get("ok") else None
+      if not res.get("ok") and res.get("error") != "users_not_found":
+        self.ids[email] = None
+        self.errors = getattr(self, "errors", {})
+        self.errors[email] = res.get("error")  # e.g. missing_scope, invalid_auth: setup problem
+    if not self.ids[email]:
+      err = getattr(self, "errors", {}).get(email)
+      return f"ERROR: users.lookupByEmail {err}" if err else "NO_SLACK_USER"
+    opened = self.api("conversations.open", {"users": self.ids[email]})
+    if not opened.get("ok"):
+      return f"ERROR: conversations.open {opened.get('error')}"
+    sent = self.api("chat.postMessage", {"channel": opened["channel"]["id"], "text": text,
+                                         "unfurl_links": False, "unfurl_media": False})
+    return "SENT" if sent.get("ok") else f"ERROR: chat.postMessage {sent.get('error')}"
+
+
+def mrkdwn_to_html(text):
+  """Slack mrkdwn (as written by the alert procedure) -> simple HTML for email."""
+  import html as _html
+  import re
+  t = _html.escape(text or "")
+  t = re.sub(r":[a-z0-9_+\-]+:", "", t)               # emoji codes
+  t = re.sub(r"\*([^*\n]+)\*", r"<b>\1</b>", t)
+  t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
+  return t.strip().replace("\n", "<br>")
+
+
+def queue_email(topic, sender, recipients, subject, html_body, text_body, tok):
+  """Publishes the same envelope the daily alerting service uses; its Pub/Sub push endpoint sends it by SMTP."""
+  import base64
+  payload = {
+      "metadata": {"appId": "ccm-realtime-alerts", "messageId": f"ccm_rt_{uuid.uuid4().hex[:12]}",
+                   "timestamp": rfc3339(dt.datetime.now(dt.timezone.utc)), "priority": "high"},
+      "headers": {"from": {"name": "GCP FinOps Alerting System", "email": sender},
+                  "to": [{"name": r.split("@")[0].title(), "email": r} for r in recipients],
+                  "subject": subject},
+      "content": {"html": html_body, "text": text_body}}
+  body = json.dumps({"messages": [{"data": base64.b64encode(json.dumps(payload).encode()).decode()}]}).encode()
   try:
-    with urllib.request.urlopen(req, timeout=20) as r:
-      return "SENT" if r.status == 200 else f"ERROR: HTTP {r.status}"
-  except urllib.error.HTTPError as e:
-    return f"ERROR: HTTP {e.code} {e.read().decode('utf-8', 'replace')[:100]}"
-  except urllib.error.URLError as e:
-    return f"ERROR: {e.reason}"
+    http("POST", f"https://pubsub.googleapis.com/v1/{topic}:publish", tok, body, {"Content-Type": "application/json"})
+    return "QUEUED"
+  except RuntimeError as e:
+    return f"ERROR: {str(e)[:80]}"
 
 
 def run_alerts(project, dataset, location, tok):
+  """Evaluates the alert rules (every run), then - at most once per NOTIFY_INTERVAL_MINUTES - sends everything
+  not yet notified as ONE combined message per destination: one FinOps channel post, one direct message per
+  owner, one email per owner."""
   proc = env("ALERT_PROCEDURE", f"{project}.{dataset}.sp_rt_evaluate_alerts")
-  limit = int(env("MAX_ALERTS_PER_RUN", "20"))
+  limit = int(env("MAX_ALERTS_PER_RUN", "100"))
+  channels = parse_channels(env("ALERT_CHANNELS", "slack_channel"))
+  interval = int(env("NOTIFY_INTERVAL_MINUTES", "60"))
   bq_query(f"CALL `{proc}`()", project, location, tok)
   events = f"`{project}.{dataset}.rt_alert_events`"
   pending = bq_query(
-      f"SELECT alert_id, rule, message, FORMAT_TIMESTAMP('%H:%M UTC', window_end) FROM {events} "
+      f"SELECT alert_id, rule, message, FORMAT_TIMESTAMP('%H:%M UTC', window_end), IFNULL(owner_email, ''), "
+      f"IFNULL(project_id, '') FROM {events} "
       f"WHERE notified_at IS NULL AND detected_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY) "
       f"ORDER BY IF(severity = 'HIGH', 0, 1), IF(STARTS_WITH(rule, 'UNCOVERED'), 0, 1), detected_at LIMIT {limit}",
       project, location, tok)
   if not pending:
     return {"new_alerts": 0}
-  url = slack_webhook(env("SLACK_WEBHOOK_SECRET", ""), tok)
-  statuses = {}
-  # One Slack message per run (split only if it would exceed Slack's ~4,000-character guidance),
-  # most urgent first, to limit pings in the on-call channel.
-  chunks, current, size = [], [], 0
+  # Cadence: send at most once per interval (measured from the last notification). Alerts keep accumulating
+  # in rt_alert_events meanwhile and go out together in the next combined message.
+  last = bq_query(f"SELECT TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), MAX(notified_at), MINUTE) FROM {events} "
+                  f"WHERE detected_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)", project, location, tok)
+  minutes_since = int(last[0][0]) if last and last[0][0] is not None else None
+  if minutes_since is not None and minutes_since < interval:
+    return {"pending": len(pending), "next_notification_in_minutes": interval - minutes_since}
+
+  data_through = max(p[3] for p in pending)
+  statuses = {p[0]: [] for p in pending}
+  if not channels:
+    for a in statuses:
+      statuses[a].append("NO_CHANNEL")
+
+  def owners_of(row):
+    return [o.strip().lower() for o in row[4].split(",") if "@" in o]
+
+  by_owner = {}
   for row in pending:
-    if current and size + len(row[2]) > 3500:
-      chunks.append(current)
-      current, size = [], 0
-    current.append(row)
-    size += len(row[2]) + 10
-  if current:
-    chunks.append(current)
-  for i, chunk in enumerate(chunks):
+    for o in owners_of(row):
+      by_owner.setdefault(o, []).append(row)
+
+  not_on_slack = []
+  if "slack_dm" in channels:
+    bot_token = read_secret(env("SLACK_BOT_TOKEN_SECRET", ""), tok)
+    bot = SlackBot(bot_token) if bot_token else None
+    for row in pending:
+      if not owners_of(row):
+        statuses[row[0]].append("slack_dm:NO_OWNER")
+    for owner, rows in by_owner.items():
+      n = len(rows)
+      header = f":bell: *{n} cost alert{'s' if n > 1 else ''} on projects you own* (data through {data_through})"
+      if not bot:
+        result = "NO_TOKEN"
+      else:
+        results = [bot.dm(owner, t) for t in chunk_messages(header, [r[2] for r in rows])]
+        result = next((x for x in results if x != "SENT"), "SENT")
+      if result == "NO_SLACK_USER":
+        not_on_slack.append(owner)
+      for r in rows:
+        statuses[r[0]].append(f"slack_dm:{result}")
+
+  if "email" in channels:
+    topic, sender = env("EMAIL_PUBSUB_TOPIC", ""), env("SMTP_USER", "")
+    cc = [c.strip() for c in env("CC_EMAILS", "").split(",") if "@" in c]
+    for owner, rows in by_owner.items():
+      n = len(rows)
+      subject = f"{n} real-time cost alert{'s' if n > 1 else ''} on projects you own"
+      html_body = ("<html><body style=\"font-family: sans-serif; color: #333; line-height: 1.5;\">"
+                   f"<p>{subject} (data through {data_through}):</p>"
+                   + "".join(f"<p style=\"border-left: 4px solid #1a73e8; padding-left: 10px;\">{mrkdwn_to_html(r[2])}</p>" for r in rows)
+                   + "<p>Thanks,<br>GCP FinOps Alerting System</p></body></html>")
+      result = (queue_email(topic, sender, [owner] + cc, subject, html_body, subject, tok)
+                if topic and sender else "NOT_CONFIGURED")
+      for r in rows:
+        statuses[r[0]].append(f"email:{result}")
+    for row in pending:
+      if not owners_of(row):
+        statuses[row[0]].append("email:NO_OWNER")
+
+  if "slack_channel" in channels:
+    url = read_secret(env("SLACK_WEBHOOK_SECRET", ""), tok)
+    url = url if url and url.startswith("https://") else None
     n = len(pending)
-    header = (f":bell: *{n} new cost alert{'s' if n > 1 else ''}* (data through {chunk[0][3]})"
-              + (f" - part {i + 1}/{len(chunks)}" if len(chunks) > 1 else ""))
-    text = header + "\n\n" + "\n\n".join(m for _a, _r, m, _w in chunk) if n > 1 else chunk[0][2]
-    status = post_slack(url, text) if url else "NO_WEBHOOK"
-    for alert_id, _r, _m, _w in chunk:
-      statuses[alert_id] = status
-  cases = " ".join("WHEN '%s' THEN '%s'" % (a, st.replace("'", "").replace("\\", "")[:200]) for a, st in statuses.items())
-  ids = ", ".join("'%s'" % a for a in statuses)
+    header = f":bell: *{n} new cost alert{'s' if n > 1 else ''}* (data through {data_through})"
+    items = [p[2] for p in pending]
+    if not_on_slack:
+      items.append(":warning: Owner not found in Slack (no direct message sent): " + ", ".join(sorted(set(not_on_slack))))
+    if url:
+      results = [post_slack(url, t) for t in chunk_messages(header, items)]
+      result = next((x for x in results if x != "SENT"), "SENT")
+    else:
+      result = "NO_WEBHOOK"
+    for p in pending:
+      statuses[p[0]].append(f"slack_channel:{result}")
+
+  final = {a: "; ".join(v) for a, v in statuses.items()}
+  cases = " ".join("WHEN '%s' THEN '%s'" % (a, st.replace("'", "").replace("\\", "")[:300]) for a, st in final.items())
+  ids = ", ".join("'%s'" % a for a in final)
   bq_query(f"UPDATE {events} SET notified_at = CURRENT_TIMESTAMP(), notify_status = CASE alert_id {cases} END "
            f"WHERE alert_id IN ({ids}) AND detected_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 DAY)",
            project, location, tok)
-  return {"new_alerts": len(pending), "rules": [p[1] for p in pending],
-          "sent": sum(1 for v in statuses.values() if v == "SENT"), "statuses": sorted(set(statuses.values()))}
+  return {"notified_alerts": len(pending), "channels": channels, "owners": len(by_owner),
+          "rules": sorted({p[1] for p in pending}), "statuses": sorted(set(final.values()))}
 
 
 def main():

@@ -50,4 +50,9 @@ SELECT
 FROM
   final_payload
   ;
+
+-- 4. Combined Slack digest (owner DMs + FinOps channel) for the anomalies logged above: ONE call per run.
+-- Returns {"status": "SKIPPED"} when daily_alert_channels has no Slack channel. CURRENT_TIMESTAMP() keeps
+-- BigQuery from caching the call.
+SELECT `${sp_anomaly_alert_digest}`(CAST(CURRENT_TIMESTAMP() AS STRING)) AS slack_digest;
 END;

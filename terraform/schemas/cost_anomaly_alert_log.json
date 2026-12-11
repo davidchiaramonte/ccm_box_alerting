@@ -9,7 +9,7 @@
     "type": "STRING",
     "mode": "NULLABLE"
   },
-   {
+  {
     "name": "project_name",
     "type": "STRING",
     "mode": "NULLABLE"
@@ -68,5 +68,17 @@
     "name": "ai_recommendation",
     "type": "STRING",
     "mode": "NULLABLE"
+  },
+  {
+    "name": "slack_notified_at",
+    "type": "TIMESTAMP",
+    "mode": "NULLABLE",
+    "description": "When the daily Slack digest (owner DM and/or FinOps channel) handled this alert"
+  },
+  {
+    "name": "slack_notify_status",
+    "type": "STRING",
+    "mode": "NULLABLE",
+    "description": "Per channel, e.g. 'slack_dm:SENT; slack_channel:SENT' (NO_SLACK_USER, NO_OWNER, NO_TOKEN, NO_WEBHOOK, ERROR: ...)"
   }
 ]

@@ -27,6 +27,42 @@ Set `enable_recommendations_in_alerts = true` to add the project's active Google
 Prerequisites: the CCM toolkit must run with `enable_recommendations = true` and a Recommender BigQuery export, which creates `vw_active_recommendations` in the billing dataset.
 
 
+## Alert channels: email, owner Slack DMs, FinOps Slack channel
+
+Each pipeline has its own list of channels, so owners and the FinOps team can be notified differently:
+
+```hcl
+daily_alert_channels             = ["email", "slack_dm", "slack_channel"]  # daily ARIMA anomalies (default ["email"])
+realtime_alert_channels          = ["slack_dm", "slack_channel"]           # real-time alerts (default ["slack_channel"])
+realtime_notify_interval_minutes = 60                                      # real-time: notify at most once an hour (0 = every run)
+```
+
+| Channel | Who | How | Daily pipeline | Real-time pipeline |
+| :--- | :--- | :--- | :--- | :--- |
+| `email` | Project owner + `cc_emails` | Pub/Sub → Cloud Run → SMTP (`smtp_*`) | One email per anomaly, with the Gemini explanation (unchanged) | One combined email per owner per notification |
+| `slack_dm` | Project owner, as a direct message | Slack app bot token, owner found by email (`users.lookupByEmail`) | One combined DM per owner per run, with the Gemini explanation | One combined DM per owner per notification |
+| `slack_channel` | FinOps channel (awareness; owners are notified separately) | Incoming webhook | One combined post per run (secret `ccm-daily-slack-webhook-<env>`) | One combined post per notification (secret `ccm-rt-slack-webhook-<env>`) |
+
+- **Owners** come from `project_owner_mapping` (`owner_email`). If an owner has no Slack account under that email, the FinOps channel post lists them ("Owner not found in Slack"), and email (if enabled) still reaches them.
+- **Separate or shared channels:** the two pipelines use separate webhook secrets, so they can post to different channels, or to the same one (store the same webhook URL in both).
+- **Combined messages:** the daily pipeline sends its Slack digest once at the end of each run (remote function `sp_anomaly_alert_digest`). The real-time collector evaluates rules every run but notifies at most once per `realtime_notify_interval_minutes`; everything not yet notified goes out together. Messages are split only if they'd exceed Slack's ~4,000-character guidance.
+- **Delivery status** per channel is recorded: `cost_anomaly_alert_log.slack_notify_status` (daily Slack) and `rt_alert_events.notify_status` (real-time), e.g. `slack_dm:SENT; slack_channel:SENT; email:QUEUED`. Other values: `NO_SLACK_USER`, `NO_OWNER`, `NO_TOKEN`, `NO_WEBHOOK`, `ERROR: …`.
+
+**Slack app setup** (once, by a Slack workspace admin):
+1. Create a Slack app. Under **OAuth & Permissions**, add the bot token scopes `chat:write`, `im:write`, `users:read`, `users:read.email`.
+2. Under **App Home**, turn on the **Messages tab** (so users can receive the app's DMs).
+3. Install the app to the workspace and copy the **Bot User OAuth Token** (`xoxb-…`).
+4. Under **Incoming Webhooks**, add a webhook for the FinOps channel (one per pipeline if you want separate channels).
+5. Store the values as secret versions (Terraform creates the secrets when a channel needs them):
+
+```bash
+printf '%s' 'xoxb-...' | gcloud secrets versions add ccm-slack-bot-token-<env> --project <project> --data-file=-
+printf '%s' 'https://hooks.slack.com/services/...' | gcloud secrets versions add ccm-daily-slack-webhook-<env> --project <project> --data-file=-
+printf '%s' 'https://hooks.slack.com/services/...' | gcloud secrets versions add ccm-rt-slack-webhook-<env> --project <project> --data-file=-
+```
+
+Never commit these values. Without a version, alerts are still recorded with `NO_TOKEN` / `NO_WEBHOOK`.
+
 ## Daily alert timing: run alerts right after the CCM pipeline
 
 The daily anomaly alert must run **after** the CCM pipeline has refreshed `project_daily_spend`. There are two ways:

@@ -160,11 +160,13 @@ resource "google_bigquery_routine" "sp_run_daily_alerting" {
     vw_unalerted_anomalies    = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.vw_unalerted_anomalies"
     sp_anomaly_alert_function = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.sp_anomaly_alert_function"
     project_owner_mapping     = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.project_owner_mapping"
+    sp_anomaly_alert_digest   = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.sp_anomaly_alert_digest"
   })
 
   depends_on = [
     google_bigquery_table.vw_unalerted_anomalies,
     google_bigquery_routine.sp_anomaly_alert_function,
+    google_bigquery_routine.sp_anomaly_alert_digest,
     google_bigquery_table.project_owner_mapping,
   ]
 }
@@ -179,4 +181,37 @@ resource "google_bigquery_dataset_iam_member" "dataform_reads_anomaly_detection"
   member     = "serviceAccount:${local.dataform_sa_email}"
 
   depends_on = [module.bigquery_infra]
+}
+
+# Remote function for the combined daily Slack digest (owner DMs + FinOps channel). Called ONCE at the end of
+# each daily alert run; the Cloud Run service sees user_defined_context mode = slack_digest. It returns
+# SKIPPED when daily_alert_channels has no Slack channel.
+resource "google_bigquery_routine" "sp_anomaly_alert_digest" {
+  project      = local.project_id
+  dataset_id   = local.dataset_configs.anomaly_detection.dataset_id
+  routine_id   = "sp_anomaly_alert_digest"
+  routine_type = "SCALAR_FUNCTION"
+  description  = "BigQuery Remote Function: sends the combined daily Slack digest (owner DMs and FinOps channel) for newly logged anomalies"
+
+  definition_body = " "
+
+  arguments {
+    name          = "run_marker"
+    data_type     = jsonencode({ "typeKind" : "STRING" })
+    argument_kind = "FIXED_TYPE"
+  }
+
+  return_type = jsonencode({ "typeKind" : "JSON" })
+
+  remote_function_options {
+    endpoint             = google_cloud_run_v2_service.anomaly_alert.uri
+    connection           = google_bigquery_connection.bigquery_cloudrun_connection.id
+    user_defined_context = { "mode" : "slack_digest" }
+  }
+
+  depends_on = [
+    module.bigquery_infra,
+    google_bigquery_connection.bigquery_cloudrun_connection,
+    google_cloud_run_v2_service.anomaly_alert
+  ]
 }

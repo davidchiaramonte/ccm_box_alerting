@@ -17,6 +17,7 @@ from typing import Optional, Union
 # Import local refactored modules
 import email_alert
 import smtp_dispatcher # [ISOLATED SERVICE DISPATCHER COMPONENT]
+import slack_notify    # Slack owner DMs (bot token) and FinOps channel webhook
 
 # --- Environment Variables (Configured dynamically via Terraform env blocks) ---
 # All hardcoded environment strings scrubbed out to generic placeholders to fulfill strict abstraction rules.
@@ -30,6 +31,13 @@ GEMINI_MODEL_ENV   = os.getenv('GEMINI_MODEL_NAME', 'gemini-3.8-flash')
 GEMINI_THINKING_BUDGET_ENV = int(os.getenv('GEMINI_THINKING_BUDGET', '128'))
 GEMINI_MAX_OUTPUT_TOKENS_ENV = int(os.getenv('GEMINI_MAX_OUTPUT_TOKENS', '1000'))
 SMTP_SECRET_ID_ENV = os.getenv('SMTP_SECRET_ID') # Full secret manager path
+# Alert channels for daily anomalies (Terraform daily_alert_channels): any of email, slack_dm, slack_channel.
+#   email         -> owner (+ CC_EMAILS) via Pub/Sub -> SMTP, one email per anomaly (unchanged)
+#   slack_dm      -> owner direct message from the Slack app (bot token), combined per owner per run
+#   slack_channel -> FinOps channel via incoming webhook, one combined post per run
+ALERT_CHANNELS = slack_notify.parse_channels(os.getenv('ALERT_CHANNELS', 'email'))
+SLACK_WEBHOOK_SECRET_ENV   = os.getenv('SLACK_WEBHOOK_SECRET', '')    # secret with the FinOps channel webhook URL
+SLACK_BOT_TOKEN_SECRET_ENV = os.getenv('SLACK_BOT_TOKEN_SECRET', '')  # secret with the Slack app bot token (xoxb-...)
 
 # --- Client & AI SDK Initializations ---
 bq_client     = bigquery.Client()
@@ -254,7 +262,12 @@ async def process_anomaly(anomaly_details: dict) -> dict:
     final_email_string = ",".join(owner_list)
 
     # Triggers Function 1 in email_alert.py: Packages the email envelope and pushes to local topic queue
-    pubsub_success = await asyncio.to_thread(
+    # (only when 'email' is one of the configured alert channels).
+    email_enabled = 'email' in ALERT_CHANNELS
+    slack_enabled = 'slack_dm' in ALERT_CHANNELS or 'slack_channel' in ALERT_CHANNELS
+    pubsub_success = False
+    if email_enabled:
+      pubsub_success = await asyncio.to_thread(
         email_alert.send_email_alert,
         email_recipient_list=final_email_string,
         project_name=project_name,
@@ -267,12 +280,136 @@ async def process_anomaly(anomaly_details: dict) -> dict:
         absolute_percent_from_threshold_str=absolute_percent_from_threshold_str,
         department_name=department_name,
         ai_rec=ai_rec
-    )
+      )
+
+    # email_alert_success marks the anomaly as alerted, so vw_unalerted_anomalies won't pick it up again.
+    # With email off, the Slack digest at the end of the run delivers it (status in slack_notify_status).
+    alert_dispatched = pubsub_success or (not email_enabled and slack_enabled)
 
     # Log to BQ, tracking topic queue publish success
-    await log_anomaly_bq_async(project_id, project_name, target_date, raw_owner, pubsub_success, False, anomaly_details.get('forecast_upper_bound'), anomaly_details.get('total_net_cost'), anomaly_details.get('absolute_distance_from_threshold'), anomaly_details.get('absolute_percent_from_threshold'), anomaly_id, most_likely_service, ai_rec)
+    await log_anomaly_bq_async(project_id, project_name, target_date, raw_owner, alert_dispatched, False, anomaly_details.get('forecast_upper_bound'), anomaly_details.get('total_net_cost'), anomaly_details.get('absolute_distance_from_threshold'), anomaly_details.get('absolute_percent_from_threshold'), anomaly_id, most_likely_service, ai_rec)
 
-    return {"anomaly_id": anomaly_id, "pubsub_publish_success": pubsub_success, "alert_suppressed": False}
+    return {"anomaly_id": anomaly_id, "pubsub_publish_success": pubsub_success, "alert_suppressed": False,
+            "channels": ALERT_CHANNELS}
+
+
+# ============================================================================
+# SLACK DIGEST (called once per daily run by the remote function sp_anomaly_alert_digest)
+# Combines every newly logged, non-suppressed anomaly into ONE FinOps channel post and ONE direct
+# message per owner, then records the outcome in cost_anomaly_alert_log.slack_notify_status.
+# ============================================================================
+def _read_secret(secret: str) -> Optional[str]:
+    if not secret:
+        return None
+    name = secret if "/versions/" in secret else f"{secret}/versions/latest"
+    if not name.startswith("projects/"):
+        name = f"projects/{PROJECT_ID_ENV}/secrets/{name}"
+    try:
+        value = access_secret_version(name).strip()
+        return value or None
+    except Exception:
+        return None  # no version yet / no access: alerts are recorded with NO_WEBHOOK / NO_TOKEN
+
+
+def _money(v) -> str:
+    try:
+        return f"${float(v):,.2f}"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def _pct(v) -> str:
+    try:
+        return f"{float(v):+.0%}"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def run_slack_digest() -> dict:
+    want_dm, want_channel = 'slack_dm' in ALERT_CHANNELS, 'slack_channel' in ALERT_CHANNELS
+    if not (want_dm or want_channel):
+        return {"status": "SKIPPED", "reason": "no Slack channel configured"}
+    log_table = f"{PROJECT_ID_ENV}.{DATASET_ID_ENV}.cost_anomaly_alert_log"
+    owners_table = f"{PROJECT_ID_ENV}.{DATASET_ID_ENV}.project_owner_mapping"
+    rows = list(bq_client.query(f"""
+        SELECT l.anomaly_id, l.project_id, l.project_name, CAST(l.usage_start_date AS STRING) AS usage_date,
+               l.owner, l.actual_cost, l.expected_spend, l.absolute_distance_from_threshold,
+               l.absolute_percent_from_threshold, l.most_likely_service, l.ai_recommendation, m.department_name
+        FROM `{log_table}` AS l
+        LEFT JOIN (SELECT project_id, ANY_VALUE(department_name) AS department_name
+                   FROM `{owners_table}` GROUP BY project_id) AS m USING (project_id)
+        WHERE l.usage_start_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY)
+          AND l.alert_log_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 DAY)
+          AND l.alert_suppressed = FALSE AND l.slack_notified_at IS NULL
+        ORDER BY l.absolute_distance_from_threshold DESC""").result())
+    if not rows:
+        return {"status": "NOTHING_TO_SEND"}
+
+    def summary(r) -> str:
+        owner = r["owner"] or "no owner mapped"
+        dept = f" ({r['department_name']})" if r["department_name"] else ""
+        return (f":rotating_light: *{r['project_name']}* (`{r['project_id']}`) on {r['usage_date']}: "
+                f"{_money(r['actual_cost'])} net vs. expected up to {_money(r['expected_spend'])} "
+                f"({_pct(r['absolute_percent_from_threshold'])}, +{_money(r['absolute_distance_from_threshold'])}). "
+                f"Likely driver: {r['most_likely_service'] or 'n/a'}. Owner: {owner}{dept}")
+
+    status = defaultdict(list)
+    not_on_slack = []
+    if want_dm:
+        token = _read_secret(SLACK_BOT_TOKEN_SECRET_ENV)
+        bot = slack_notify.SlackBot(token) if token else None
+        by_owner = defaultdict(list)
+        for r in rows:
+            owners = [o.strip() for o in (r["owner"] or "").split(",") if "@" in o]
+            if not owners:
+                status[r["anomaly_id"]].append("slack_dm:NO_OWNER")
+            for o in owners:
+                by_owner[o.lower()].append(r)
+        for owner, items in by_owner.items():
+            n = len(items)
+            header = f":rotating_light: *{n} daily cost anomal{'ies' if n > 1 else 'y'} on projects you own*"
+            blocks = []
+            for r in items:
+                rec = slack_notify.html_to_mrkdwn(r["ai_recommendation"] or "")
+                rec = (rec[:1200] + "...") if len(rec) > 1200 else rec
+                blocks.append(summary(r) + ("\n>*Suggested next steps:* " + rec.replace("\n", "\n>") if rec else ""))
+            if not bot:
+                result = "NO_TOKEN"
+            else:
+                results = [bot.dm(owner, text) for text in slack_notify.chunk_messages(header, blocks)]
+                result = next((x for x in results if x != "SENT"), "SENT")
+            if result == "NO_SLACK_USER":
+                not_on_slack.append(owner)
+            for r in items:
+                status[r["anomaly_id"]].append(f"slack_dm:{result}")
+    if want_channel:
+        url = _read_secret(SLACK_WEBHOOK_SECRET_ENV)
+        n = len(rows)
+        header = f":bell: *{n} daily cost anomal{'ies' if n > 1 else 'y'}* (FinOps awareness; owners are notified separately)"
+        items = [summary(r) for r in rows]
+        if not_on_slack:
+            items.append(":warning: Owner not found in Slack (no direct message sent): " + ", ".join(sorted(set(not_on_slack))))
+        if url:
+            results = [slack_notify.post_webhook(url, text) for text in slack_notify.chunk_messages(header, items)]
+            result = next((x for x in results if x != "SENT"), "SENT")
+        else:
+            result = "NO_WEBHOOK"
+        for r in rows:
+            status[r["anomaly_id"]].append(f"slack_channel:{result}")
+
+    keys = [f"{r['anomaly_id']}|{r['usage_date']}" for r in rows]
+    vals = ["; ".join(status[r["anomaly_id"]])[:500] for r in rows]
+    bq_client.query(f"""
+        UPDATE `{log_table}` AS t
+        SET slack_notified_at = CURRENT_TIMESTAMP(), slack_notify_status = s.v
+        FROM (SELECT k, v FROM UNNEST(@keys) AS k WITH OFFSET i JOIN UNNEST(@vals) AS v WITH OFFSET j ON i = j) AS s
+        WHERE CONCAT(t.anomaly_id, '|', CAST(t.usage_start_date AS STRING)) = s.k
+          AND t.usage_start_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY)
+          AND t.alert_suppressed = FALSE AND t.slack_notified_at IS NULL""",
+        job_config=bigquery.QueryJobConfig(query_parameters=[
+            bigquery.ArrayQueryParameter("keys", "STRING", keys),
+            bigquery.ArrayQueryParameter("vals", "STRING", vals)])).result()
+    return {"status": "DONE", "anomalies": len(rows), "statuses": sorted(set(vals))}
 
 # ============================================================================
 # ROUTE 1: PATH FOR BIGQUERY REMOTE FUNCTION CALLS
@@ -283,6 +420,15 @@ async def handle_bq_remote_function(request: Request) -> dict:
     request_json = await request.json()
     if 'calls' not in request_json:
         raise HTTPException(status_code=400, detail="Invalid BigQuery remote function invocation envelope")
+
+    # sp_anomaly_alert_digest (user_defined_context mode = slack_digest): one combined Slack digest per run
+    if (request_json.get('userDefinedContext') or {}).get('mode') == 'slack_digest':
+        try:
+            result = await asyncio.to_thread(run_slack_digest)
+        except Exception as e:
+            logging.error(f"Slack digest failed: {e}", exc_info=True)
+            result = {"status": "ERROR", "error": str(e)[:300]}
+        return {"replies": [result for _ in request_json['calls']]}
 
     anomalies_by_project = defaultdict(list)
     for call in request_json['calls']:

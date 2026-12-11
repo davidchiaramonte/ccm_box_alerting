@@ -41,3 +41,10 @@ enable_recommendations_in_alerts = false # true = add active Recommender recomme
 #   post_pipeline_procedures = ["<project>.anomaly_detection.sp_run_daily_alerting"]
 # and then set daily_alert_schedule = null here.
 # daily_alert_schedule = "every day 12:00"
+
+# Alert channels: any of "email" (owner + cc_emails via SMTP), "slack_dm" (owner direct message from the Slack app,
+# bot token in secret ccm-slack-bot-token-<env>), "slack_channel" (FinOps channel via incoming webhook: daily uses
+# ccm-daily-slack-webhook-<env>, real-time uses ccm-rt-slack-webhook-<env>, so they can be different channels).
+# daily_alert_channels             = ["email"]
+# realtime_alert_channels          = ["slack_channel"]
+# realtime_notify_interval_minutes = 60
