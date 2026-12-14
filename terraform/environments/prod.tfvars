@@ -46,3 +46,21 @@ daily_alert_schedule = null  # Box setup: set post_pipeline_procedures in the CC
 daily_alert_channels             = ["email", "slack_dm", "slack_channel"]  # Box: owner email + owner DM + FinOps channel
 realtime_alert_channels          = ["slack_dm", "slack_channel"]           # used only if enable_realtime_alerts = true
 realtime_notify_interval_minutes = 60                                      # one combined notification per hour at most
+
+# CUD under-utilization alerts (FinOps channel only; owners are not notified). Fires when usage stays below a
+# commitment (resource CUDs and spend-based / flex CUDs) so FinOps can move workloads onto it, right-size, or
+# lower flex CUD amounts. Two options, enable either or both:
+#   cud_unused_realtime_alerts   = real-time early warning, rule UNUSED_COMMITMENT (needs enable_realtime_alerts
+#                                  and "slack_channel" in realtime_alert_channels)
+#   cud_utilization_daily_alerts = daily check on settled billing (exact), after each daily alert run
+cud_unused_realtime_alerts   = false  # Box demo: set true with enable_realtime_alerts to get the real-time rule
+cud_utilization_daily_alerts = false  # Box demo: set true for the daily settled check
+# cud_unused_min_pct        = 0.10  # alert when 10% or more of a commitment is unused (utilization below 90%)
+# cud_unused_min_hourly     = 0     # minimum idle commitment fee, $/h (daily uses 24 x this per day)
+# cud_unused_min_hours      = 6     # real-time: sustained hours before the first alert
+# cud_unused_followup_hours = 24    # real-time: follow-up alert (UNUSED_COMMITMENT_PERSISTING_24H)
+# cud_unused_cooldown_hours = 24    # real-time: repeat suppression per commitment pool and rule
+# cud_daily_settle_days     = 2     # daily: evaluate the day that is 2 days old (credits arrive late)
+# cud_daily_trend_days      = 7     # daily: days of utilization trend in the message
+# cud_daily_cooldown_days   = 7     # daily: at most a weekly reminder per commitment pool
+# cud_slack_webhook_secret_id = ""  # daily: separate FinOps webhook secret for CUD alerts ("" = ccm-daily-slack-webhook-<env>)

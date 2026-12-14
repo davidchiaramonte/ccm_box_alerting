@@ -38,6 +38,17 @@
                             region (billing-account level), >= uncovered_min_hourly in every window
                             for >= uncovered_min_minutes. Follow-ups _PERSISTING_6H / _PERSISTING_24H
                             (each once per 24 h) so the on-caller sees it is still going.
+   UNUSED_COMMITMENT        CUD under-utilization (FinOps channel only, no owner messages): per
+                            commitment pool (resource CUD: series x vCPU/RAM x region; spend-based
+                            CUD: fee pool, e.g. Compute Flexible CUDs), billing-account level, the
+                            unused share >= cud_unused_min_pct and idle fee >= cud_unused_min_hourly
+                            in every window for >= cud_unused_min_minutes. Follow-up
+                            _PERSISTING_<n>H at cud_unused_followup_minutes. Off unless
+                            cud_unused_enabled (Terraform cud_unused_realtime_alerts).
+                            Estimate per window = eligible usage in the reference billing hour
+                            (all projects, rt_ref_commitment_hourly) + the change in live usage of the
+                            monitored projects since that hour; windows without a matured reference
+                            hour that the collector also covered count as "not idle".
 
    [REVIEW REQUIRED - A1] Thresholds: rt_alert_settings.
    [REVIEW REQUIRED - A2] Baselines come from matured billing hours (>= 12 h old); real-time
@@ -45,6 +56,10 @@
    absolute $/h minimums are there to absorb.
    [REVIEW REQUIRED - A3] Suggested commitment = average vCPUs / GiB above commitments over the
    sustained period. Confirm the usage is persistent (and right-size) before buying.
+   [REVIEW REQUIRED - A5] UNUSED_COMMITMENT is an early warning; the daily settled report
+   (anomaly_detection.vw_cud_utilization_daily) is the exact figure. Projects outside
+   realtime_metrics_projects are assumed flat since the reference hour. A commitment that ends or
+   starts in the last ~12 h is not seen until a matured billing hour shows it.
    ===================================================================================== */
 
 CREATE OR REPLACE PROCEDURE `${rt_dataset}.sp_rt_evaluate_alerts`()
@@ -127,7 +142,9 @@ BEGIN
     sku_description STRING, region STRING, cud_series STRING,
     current_hourly_gross FLOAT64, current_hourly_net FLOAT64, baseline_hourly_net FLOAT64, expected_upper_hourly FLOAT64,
     uncovered_hourly FLOAT64, uncovered_vcpu FLOAT64, uncovered_ram_gib FLOAT64, committed_vcpu FLOAT64,
-    sustained_minutes INT64, top_projects STRING
+    sustained_minutes INT64, top_projects STRING,
+    commitment_type STRING, commitment_label STRING, commitment_unit STRING, committed_amount FLOAT64,
+    idle_amount FLOAT64, committed_hourly_cost FLOAT64, idle_hourly_cost FLOAT64, idle_pct FLOAT64
   );
 
   -- NEW_PROJECT / NEW_SPEND
@@ -309,15 +326,140 @@ BEGIN
   LEFT JOIN commits AS c USING (cud_series, region)
   WHERE s.sustained_minutes >= cfg.uncovered_min_minutes;
 
+  -- UNUSED_COMMITMENT (CUD under-utilization), per commitment pool across all projects
+  IF (SELECT IFNULL(cud_unused_enabled, FALSE) FROM cfg) THEN
+    BEGIN
+      -- Reference billing hours (matured, all projects) of the last ~2 days
+      CREATE TEMP TABLE cud_ref AS
+      SELECT * FROM `${rt_dataset}.rt_ref_commitment_hourly`
+      WHERE usage_hour > TIMESTAMP_SUB(v_last, INTERVAL 49 HOUR) AND committed > 0 AND has_live_map;
+
+      -- 5-minute windows the collector covered, and how many per hour
+      CREATE TEMP TABLE cud_win AS
+      SELECT window_start, TIMESTAMP_TRUNC(window_start, HOUR) AS h,
+             COUNT(*) OVER (PARTITION BY TIMESTAMP_TRUNC(window_start, HOUR)) AS hour_windows
+      FROM (SELECT DISTINCT window_start FROM rt5);
+
+      -- Live eligible usage of the monitored projects per window x pool x project
+      -- (resource: vCPUs / GiB; spend: gross $/h x live_factor)
+      CREATE TEMP TABLE cud_live AS
+      SELECT window_start, CONCAT('RESOURCE|', cud_series, '|', IF(price_driver = 'gce_core', 'Core', 'Ram'), '|', region) AS pool_key,
+             project_id, SUM(usage_amount) * 12 AS live
+      FROM rt5 WHERE price_driver IN ('gce_core', 'gce_ram') AND cud_series IS NOT NULL
+      GROUP BY 1, 2, 3
+      UNION ALL
+      SELECT r.window_start, s.pool_key, r.project_id, SUM(r.gross_cost * s.live_factor) * 12
+      FROM rt5 AS r JOIN `${rt_dataset}.rt_ref_commitment_skus` AS s ON s.sku_id = r.sku_id AND s.region = r.region
+      GROUP BY 1, 2, 3;
+
+      CREATE TEMP TABLE cud_est AS
+      WITH pools AS (
+        SELECT pool_key, ARRAY_AGG(r ORDER BY usage_hour DESC LIMIT 1)[OFFSET(0)] AS p
+        FROM cud_ref AS r GROUP BY 1
+      ),
+      live_w AS (
+        SELECT w.window_start, w.h, w.hour_windows, p.pool_key, IFNULL(SUM(l.live), 0) AS live
+        FROM cud_win AS w CROSS JOIN pools AS p
+        LEFT JOIN cud_live AS l ON l.window_start = w.window_start AND l.pool_key = p.pool_key
+        GROUP BY 1, 2, 3, 4
+      ),
+      live_h AS (
+        -- Hourly average of the live usage, only for hours the collector covered well (>= 10 windows)
+        SELECT h, pool_key, SUM(live) / 12 AS live_avg FROM live_w WHERE hour_windows >= 10 GROUP BY 1, 2
+      ),
+      ref_hour AS (
+        -- Latest matured billing hour per pool that the collector also covered
+        SELECT r.pool_key, MAX(r.usage_hour) AS ref_h
+        FROM cud_ref AS r JOIN live_h AS l ON l.h = r.usage_hour AND l.pool_key = r.pool_key
+        GROUP BY 1
+      ),
+      picked AS (
+        -- Windows up to the reference hour use their own billing hour; later windows use the reference hour
+        SELECT lw.*, IF(lw.h <= rh.ref_h, lw.h, rh.ref_h) AS use_h
+        FROM live_w AS lw JOIN ref_hour AS rh USING (pool_key)
+      )
+      SELECT k.window_start, k.pool_key, r.committed, r.committed_cost,
+             LEAST(r.committed, GREATEST(0, r.eligible + k.live - lh.live_avg)) AS est_used
+      FROM picked AS k
+      LEFT JOIN cud_ref AS r ON r.pool_key = k.pool_key AND r.usage_hour = k.use_h
+      LEFT JOIN live_h AS lh ON lh.pool_key = k.pool_key AND lh.h = k.use_h;
+
+      INSERT INTO candidates (alert_key, rule, cooldown_hours, service, region, cud_series, sustained_minutes, top_projects,
+                              commitment_type, commitment_label, commitment_unit, committed_amount, idle_amount,
+                              committed_hourly_cost, idle_hourly_cost, idle_pct)
+      WITH flagged AS (
+        SELECT e.*, e.committed - e.est_used AS idle,
+               (e.committed - e.est_used) * SAFE_DIVIDE(e.committed_cost, e.committed) AS idle_cost,
+               IFNULL(SAFE_DIVIDE(e.committed - e.est_used, e.committed) >= cfg.cud_unused_min_pct
+                      AND (e.committed - e.est_used) * SAFE_DIVIDE(e.committed_cost, e.committed) >= IFNULL(cfg.cud_unused_min_hourly, 0),
+                      FALSE) AS above
+        FROM cud_est AS e CROSS JOIN cfg
+      ),
+      runs AS (
+        SELECT pool_key, MAX(IF(NOT above, window_start, NULL)) AS last_below, MIN(window_start) AS first_window
+        FROM flagged GROUP BY 1
+      ),
+      sustained AS (
+        SELECT f.pool_key,
+               TIMESTAMP_DIFF(v_last, COALESCE(r.last_below, TIMESTAMP_SUB(r.first_window, INTERVAL 5 MINUTE)), MINUTE) AS sustained_minutes,
+               AVG(f.committed) AS committed, AVG(f.idle) AS idle, AVG(f.committed_cost) AS committed_cost,
+               AVG(f.idle_cost) AS idle_cost, SAFE_DIVIDE(AVG(f.idle), AVG(f.committed)) AS idle_pct
+        FROM flagged AS f JOIN runs AS r USING (pool_key)
+        WHERE f.window_start > COALESCE(r.last_below, TIMESTAMP '1970-01-01') AND f.above
+        GROUP BY 1, 2
+      ),
+      latest AS (SELECT pool_key FROM flagged WHERE window_start = v_last AND above),
+      info AS (
+        SELECT pool_key, ARRAY_AGG(r ORDER BY usage_hour DESC LIMIT 1)[OFFSET(0)] AS p FROM cud_ref AS r GROUP BY 1
+      ),
+      drops AS (
+        -- Monitored projects whose eligible usage fell the most: trailing hour vs. the same hour yesterday
+        SELECT pool_key,
+               STRING_AGG(FORMAT('%s %+.*f', IFNULL(project_id, '(none)'), IF(STARTS_WITH(pool_key, 'SPEND'), 2, 1), d), '; '
+                          ORDER BY d LIMIT 3) AS top_drops
+        FROM (
+          SELECT pool_key, project_id,
+                 SUM(IF(window_start > TIMESTAMP_SUB(v_last, INTERVAL 1 HOUR), live, 0)) / 12
+                   - SUM(IF(window_start > TIMESTAMP_SUB(v_last, INTERVAL 25 HOUR)
+                            AND window_start <= TIMESTAMP_SUB(v_last, INTERVAL 24 HOUR), live, 0)) / 12 AS d
+          FROM cud_live
+          WHERE window_start > TIMESTAMP_SUB(v_last, INTERVAL 25 HOUR)
+          GROUP BY 1, 2
+        )
+        WHERE d < 0
+        GROUP BY 1
+      )
+      SELECT CONCAT(m.rule, '|', s.pool_key), m.rule, IFNULL(cfg.cud_unused_cooldown_hours, 24),
+             IF(i.p.commitment_type = 'RESOURCE', 'Compute Engine', 'Commitments'), i.p.region, i.p.cud_series,
+             s.sustained_minutes, d.top_drops,
+             i.p.commitment_type, i.p.label, i.p.unit, s.committed, s.idle, s.committed_cost, s.idle_cost, s.idle_pct
+      FROM sustained AS s
+      JOIN latest USING (pool_key)
+      JOIN info AS i USING (pool_key)
+      CROSS JOIN cfg
+      CROSS JOIN UNNEST([STRUCT(
+          IF(s.sustained_minutes >= cfg.cud_unused_followup_minutes,
+             FORMAT('UNUSED_COMMITMENT_PERSISTING_%dH', DIV(cfg.cud_unused_followup_minutes, 60)),
+             'UNUSED_COMMITMENT') AS rule)]) AS m
+      LEFT JOIN drops AS d USING (pool_key)
+      WHERE s.sustained_minutes >= cfg.cud_unused_min_minutes;
+    EXCEPTION WHEN ERROR THEN
+      SELECT 'UNUSED_COMMITMENT skipped: ' || @@error.message AS note;
+    END;
+  END IF;
+
   -- Append alerts not raised for the same key within its cooldown
   INSERT INTO `${rt_dataset}.rt_alert_events`
     (alert_id, alert_key, rule, severity, detected_at, window_end, project_id, service, sku_description, region,
      cud_series, current_hourly_gross, current_hourly_net, baseline_hourly_net, expected_upper_hourly, delta_hourly, pct_change,
      uncovered_hourly, uncovered_vcpu, uncovered_ram_gib, committed_vcpu, sustained_minutes, top_namespaces,
-     top_projects, owner_email, department_name, message)
+     top_projects, owner_email, department_name, message,
+     commitment_type, commitment_label, commitment_unit, committed_amount, idle_amount, committed_hourly_cost,
+     idle_hourly_cost, idle_pct)
   SELECT
     GENERATE_UUID(), c.alert_key, c.rule,
-    CASE WHEN c.rule LIKE 'UNCOVERED%' OR c.rule = 'NEW_PROJECT' THEN 'HIGH'
+    CASE WHEN c.rule LIKE 'UNUSED%' THEN IF(c.rule LIKE '%PERSISTING%', 'HIGH', 'MEDIUM')
+         WHEN c.rule LIKE 'UNCOVERED%' OR c.rule = 'NEW_PROJECT' THEN 'HIGH'
          WHEN c.current_hourly_net - IFNULL(c.baseline_hourly_net, 0) >= 5 * cfg.jump_min_delta_hourly THEN 'HIGH'
          ELSE 'MEDIUM' END,
     v_now, TIMESTAMP_ADD(v_last, INTERVAL 5 MINUTE), c.project_id, c.service, c.sku_description, c.region, c.cud_series,
@@ -325,7 +467,7 @@ BEGIN
     c.current_hourly_net - IFNULL(c.baseline_hourly_net, 0),
     SAFE_DIVIDE(c.current_hourly_net - c.baseline_hourly_net, c.baseline_hourly_net),
     c.uncovered_hourly, c.uncovered_vcpu, c.uncovered_ram_gib, c.committed_vcpu, c.sustained_minutes,
-    IF(c.service IN ('Compute Engine', 'Kubernetes Engine'), n.top_namespaces, NULL),
+    IF(c.service IN ('Compute Engine', 'Kubernetes Engine') AND c.rule NOT LIKE 'UNUSED%', n.top_namespaces, NULL),
     c.top_projects, o.owner_email, o.department_name,
     CASE
       WHEN c.rule LIKE 'UNCOVERED%' THEN FORMAT(
@@ -333,6 +475,21 @@ BEGIN
         REPLACE(c.rule, '_', ' '), c.cud_series, c.region, c.uncovered_hourly, c.uncovered_hourly * 730,
         c.sustained_minutes, IFNULL(c.uncovered_vcpu, 0), IFNULL(c.uncovered_ram_gib, 0), IFNULL(c.committed_vcpu, 0),
         IFNULL(c.top_projects, 'n/a'))
+      WHEN c.rule LIKE 'UNUSED%' THEN CONCAT(FORMAT(
+        ':chart_with_downwards_trend: *%s* (%s): *%s*%s\n*%s* of *%s* committed is unused (%.0f%%): about *%.2f $/h* of commitment fees paying for nothing (about %.0f $/month if it persists), sustained for *%s*.\n',
+        REPLACE(c.rule, '_', ' '), IF(c.commitment_type = 'RESOURCE', 'resource CUD', 'spend-based CUD'), c.commitment_label,
+        IF(c.commitment_type = 'RESOURCE', CONCAT(' in *', c.region, '*'), ''),
+        IF(c.commitment_unit = '$/h', FORMAT('%.2f $/h', c.idle_amount), FORMAT('%.1f %s', c.idle_amount, c.commitment_unit)),
+        IF(c.commitment_unit = '$/h', FORMAT('%.2f $/h', c.committed_amount), FORMAT('%.1f %s', c.committed_amount, c.commitment_unit)),
+        100 * c.idle_pct, c.idle_hourly_cost, c.idle_hourly_cost * 730,
+        IF(c.sustained_minutes >= 2820, FORMAT('at least %d h (the whole 48 h look-back)', DIV(c.sustained_minutes, 60)),
+           IF(c.sustained_minutes >= 120, FORMAT('%d h', DIV(c.sustained_minutes, 60)), FORMAT('%d min', c.sustained_minutes)))),
+        IF(c.top_projects IS NULL, '',
+           FORMAT('Biggest drops in eligible usage vs. this time yesterday (%s): %s\n',
+                  IF(c.commitment_unit = '$/h', '$/h', c.commitment_unit), c.top_projects)),
+        IF(c.commitment_type = 'RESOURCE',
+           'Options for FinOps: move eligible workloads (same machine series and region, any project sharing the CUD) onto the commitment, or check CUD sharing; resource CUDs cannot be cancelled mid-term, so right-size at renewal.',
+           'Options for FinOps: shift eligible spend under the commitment, check that the projects using it share the CUD, or lower the commitment amount (e.g. flex CUD dollars) at the next purchase or renewal.'))
       ELSE CONCAT(FORMAT(
         '%s *%s*: `%s` / %s%s\nNow *%.2f $/h net* (%.2f $/h before credits)%s.\nOwner: %s',
         CASE WHEN c.rule IN ('NEW_PROJECT', 'NEW_SPEND') THEN ':new:' WHEN c.rule = 'TREND_48H' THEN ':chart_with_upwards_trend:'
@@ -355,7 +512,9 @@ BEGIN
         IFNULL(CONCAT(o.owner_email, IFNULL(CONCAT(' (', o.department_name, ')'), '')), 'not mapped')),
         IF(c.service IN ('Compute Engine', 'Kubernetes Engine') AND n.top_namespaces IS NOT NULL,
            CONCAT('\nTop namespaces: ', n.top_namespaces), ''))
-    END
+    END,
+    c.commitment_type, c.commitment_label, c.commitment_unit, c.committed_amount, c.idle_amount, c.committed_hourly_cost,
+    c.idle_hourly_cost, c.idle_pct
   FROM candidates AS c
   CROSS JOIN cfg
   LEFT JOIN owners AS o ON o.project_id = c.project_id

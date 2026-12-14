@@ -12,6 +12,7 @@ import vertexai
 from vertexai.generative_models import GenerativeModel
 from collections import defaultdict
 import time
+import threading
 from typing import Optional, Union
 
 # Import local refactored modules
@@ -38,6 +39,9 @@ SMTP_SECRET_ID_ENV = os.getenv('SMTP_SECRET_ID') # Full secret manager path
 ALERT_CHANNELS = slack_notify.parse_channels(os.getenv('ALERT_CHANNELS', 'email'))
 SLACK_WEBHOOK_SECRET_ENV   = os.getenv('SLACK_WEBHOOK_SECRET', '')    # secret with the FinOps channel webhook URL
 SLACK_BOT_TOKEN_SECRET_ENV = os.getenv('SLACK_BOT_TOKEN_SECRET', '')  # secret with the Slack app bot token (xoxb-...)
+# Daily CUD utilization alerts (Terraform cud_utilization_daily_alerts): FinOps channel only. Uses its own webhook
+# secret when set, otherwise the daily FinOps channel webhook.
+CUD_SLACK_WEBHOOK_SECRET_ENV = os.getenv('CUD_SLACK_WEBHOOK_SECRET', '') or SLACK_WEBHOOK_SECRET_ENV
 
 # --- Client & AI SDK Initializations ---
 bq_client     = bigquery.Client()
@@ -412,6 +416,45 @@ def run_slack_digest() -> dict:
     return {"status": "DONE", "anomalies": len(rows), "statuses": sorted(set(vals))}
 
 # ============================================================================
+# CUD UTILIZATION DIGEST (called once per daily run by the remote function sp_cud_utilization_digest)
+# Runs sp_cud_utilization_alerts (settled CUD utilization -> cud_utilization_alert_log), then posts every
+# not-yet-notified row as ONE FinOps channel message. FinOps only: commitments have no project owner.
+# ============================================================================
+_cud_digest_lock = threading.Lock()  # BigQuery can retry / duplicate remote calls: serialize them
+
+
+def run_cud_digest() -> dict:
+    with _cud_digest_lock:
+        bq_client.query(f"CALL `{PROJECT_ID_ENV}.{DATASET_ID_ENV}.sp_cud_utilization_alerts`()").result()
+        log_table = f"{PROJECT_ID_ENV}.{DATASET_ID_ENV}.cud_utilization_alert_log"
+        rows = list(bq_client.query(f"""
+            SELECT alert_id, message, CAST(usage_date AS STRING) AS usage_date
+            FROM `{log_table}`
+            WHERE slack_notified_at IS NULL AND detected_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+            ORDER BY idle_cost DESC""").result())
+        if not rows:
+            return {"status": "NOTHING_TO_SEND"}
+        n = len(rows)
+        latest = max(r["usage_date"] for r in rows)
+        header = (f":chart_with_downwards_trend: *{n} under-utilized commitment{'s' if n > 1 else ''}* "
+                  f"(settled billing through {latest}; FinOps only, owners are not notified)")
+        url = _read_secret(CUD_SLACK_WEBHOOK_SECRET_ENV)
+        if url and url.startswith("https://"):
+            results = [slack_notify.post_webhook(url, text)
+                       for text in slack_notify.chunk_messages(header, [r["message"] for r in rows])]
+            result = next((x for x in results if x != "SENT"), "SENT")
+        else:
+            result = "NO_WEBHOOK"
+        status = f"slack_channel:{result}"[:500]
+        bq_client.query(f"""
+            UPDATE `{log_table}` SET slack_notified_at = CURRENT_TIMESTAMP(), slack_notify_status = @status
+            WHERE alert_id IN UNNEST(@ids) AND slack_notified_at IS NULL""",
+            job_config=bigquery.QueryJobConfig(query_parameters=[
+                bigquery.ScalarQueryParameter("status", "STRING", status),
+                bigquery.ArrayQueryParameter("ids", "STRING", [r["alert_id"] for r in rows])])).result()
+        return {"status": "DONE", "alerts": n, "slack": status}
+
+# ============================================================================
 # ROUTE 1: PATH FOR BIGQUERY REMOTE FUNCTION CALLS
 # Endpoint: '/' (FastAPI POST)
 # ============================================================================
@@ -427,6 +470,15 @@ async def handle_bq_remote_function(request: Request) -> dict:
             result = await asyncio.to_thread(run_slack_digest)
         except Exception as e:
             logging.error(f"Slack digest failed: {e}", exc_info=True)
+            result = {"status": "ERROR", "error": str(e)[:300]}
+        return {"replies": [result for _ in request_json['calls']]}
+
+    # sp_cud_utilization_digest (user_defined_context mode = cud_digest): daily CUD utilization, FinOps channel
+    if (request_json.get('userDefinedContext') or {}).get('mode') == 'cud_digest':
+        try:
+            result = await asyncio.to_thread(run_cud_digest)
+        except Exception as e:
+            logging.error(f"CUD utilization digest failed: {e}", exc_info=True)
             result = {"status": "ERROR", "error": str(e)[:300]}
         return {"replies": [result for _ in request_json['calls']]}
 

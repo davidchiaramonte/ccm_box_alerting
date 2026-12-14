@@ -58,10 +58,29 @@ WHEN NOT MATCHED THEN
 
 UPDATE `${rt_dataset}.rt_alert_settings` SET arima_prob_threshold = 0.99 WHERE arima_prob_threshold IS NULL;
 
+-- UNUSED_COMMITMENT (CUD under-utilization). These columns are managed by Terraform (variables
+-- cud_unused_*): the UPDATE below re-applies them whenever a variable changes, so tune them there.
+ALTER TABLE `${rt_dataset}.rt_alert_settings`
+  ADD COLUMN IF NOT EXISTS cud_unused_enabled          BOOL    OPTIONS (description = 'UNUSED_COMMITMENT: evaluate the rule (Terraform cud_unused_realtime_alerts)'),
+  ADD COLUMN IF NOT EXISTS cud_unused_min_pct          FLOAT64 OPTIONS (description = 'UNUSED_COMMITMENT: minimum unused share of a commitment (0.10 = 10%), in every window'),
+  ADD COLUMN IF NOT EXISTS cud_unused_min_hourly       FLOAT64 OPTIONS (description = 'UNUSED_COMMITMENT: minimum idle commitment cost ($/h), in every window'),
+  ADD COLUMN IF NOT EXISTS cud_unused_min_minutes      INT64   OPTIONS (description = 'UNUSED_COMMITMENT: minutes the under-use must be sustained before the first alert'),
+  ADD COLUMN IF NOT EXISTS cud_unused_followup_minutes INT64   OPTIONS (description = 'UNUSED_COMMITMENT: sustained minutes for the follow-up alert (_PERSISTING_<n>H)'),
+  ADD COLUMN IF NOT EXISTS cud_unused_cooldown_hours   INT64   OPTIONS (description = 'UNUSED_COMMITMENT: hours before the same commitment pool and rule can alert again');
+
+UPDATE `${rt_dataset}.rt_alert_settings`
+SET cud_unused_enabled          = ${cud_unused_enabled},
+    cud_unused_min_pct          = ${cud_unused_min_pct},
+    cud_unused_min_hourly       = ${cud_unused_min_hourly},
+    cud_unused_min_minutes      = ${cud_unused_min_minutes},
+    cud_unused_followup_minutes = ${cud_unused_followup_minutes},
+    cud_unused_cooldown_hours   = ${cud_unused_cooldown_hours}
+WHERE config_id = 'default';
+
 CREATE TABLE IF NOT EXISTS `${rt_dataset}.rt_alert_events` (
   alert_id              STRING    NOT NULL,
   alert_key             STRING    NOT NULL OPTIONS (description = 'Rule + scope; used for repeat suppression'),
-  rule                  STRING    NOT NULL OPTIONS (description = 'NEW_PROJECT, NEW_SPEND, SKU_JUMP, TREND_48H, ARIMA_ANOMALY, UNCOVERED_ON_DEMAND[_PERSISTING_6H|_24H]'),
+  rule                  STRING    NOT NULL OPTIONS (description = 'NEW_PROJECT, NEW_SPEND, SKU_JUMP, TREND_48H, ARIMA_ANOMALY, UNCOVERED_ON_DEMAND[_PERSISTING_6H|_24H], UNUSED_COMMITMENT[_PERSISTING_<n>H]'),
   severity              STRING,
   detected_at           TIMESTAMP NOT NULL,
   window_end            TIMESTAMP OPTIONS (description = 'End of the latest 5-minute window the alert is based on'),
@@ -94,3 +113,14 @@ CLUSTER BY rule, project_id;
 
 -- Upgrade from earlier versions (no-op on new installs)
 ALTER TABLE `${rt_dataset}.rt_alert_events` ADD COLUMN IF NOT EXISTS expected_upper_hourly FLOAT64;
+
+-- UNUSED_COMMITMENT columns
+ALTER TABLE `${rt_dataset}.rt_alert_events`
+  ADD COLUMN IF NOT EXISTS commitment_type       STRING  OPTIONS (description = 'UNUSED_COMMITMENT: RESOURCE or SPEND'),
+  ADD COLUMN IF NOT EXISTS commitment_label      STRING  OPTIONS (description = 'UNUSED_COMMITMENT: commitment pool, e.g. N2 vCPU (resource) or the fee SKU (spend-based)'),
+  ADD COLUMN IF NOT EXISTS commitment_unit       STRING  OPTIONS (description = 'vCPU, GiB or $/h'),
+  ADD COLUMN IF NOT EXISTS committed_amount      FLOAT64 OPTIONS (description = 'Average committed vCPUs / GiB / fee $/h over the sustained period'),
+  ADD COLUMN IF NOT EXISTS idle_amount           FLOAT64 OPTIONS (description = 'Average unused vCPUs / GiB / fee $/h over the sustained period'),
+  ADD COLUMN IF NOT EXISTS committed_hourly_cost FLOAT64 OPTIONS (description = 'Commitment fee ($/h)'),
+  ADD COLUMN IF NOT EXISTS idle_hourly_cost      FLOAT64 OPTIONS (description = 'Commitment fee paid for unused commitment ($/h)'),
+  ADD COLUMN IF NOT EXISTS idle_pct              FLOAT64 OPTIONS (description = 'Unused share of the commitment (0.25 = 25%)');

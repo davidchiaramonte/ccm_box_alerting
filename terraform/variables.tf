@@ -276,3 +276,124 @@ variable "realtime_owner_mapping_table" {
   type        = string
   default     = ""
 }
+
+#############################################################
+# CUD UNDER-UTILIZATION ALERTS - OPTIONAL, OFF BY DEFAULT    #
+#############################################################
+# Alerts when usage falls below committed use discounts (resource and spend-based / flex CUDs), so FinOps can
+# move workloads onto the commitment, right-size, or lower flex CUD amounts. FinOps channel ONLY (owners are
+# not notified). Two options, enable either or both:
+#   cud_unused_realtime_alerts   -> real-time rule UNUSED_COMMITMENT (needs enable_realtime_alerts and
+#                                   "slack_channel" in realtime_alert_channels; ccm-rt-slack-webhook-<env>)
+#   cud_utilization_daily_alerts -> daily check on settled billing (exact), one combined FinOps post per run
+#                                   (ccm-daily-slack-webhook-<env>, or cud_slack_webhook_secret_id)
+
+variable "cud_unused_realtime_alerts" {
+  description = "Real-time rule UNUSED_COMMITMENT: alert the FinOps channel when usage stays below a commitment (early warning, estimated). Needs enable_realtime_alerts."
+  type        = bool
+  default     = false
+}
+
+variable "cud_utilization_daily_alerts" {
+  description = "Daily CUD utilization check on settled billing (exact). Runs at the end of each daily alert run (sp_run_daily_alerting) and posts one combined message to the FinOps channel."
+  type        = bool
+  default     = false
+}
+
+variable "cud_unused_min_pct" {
+  description = "Both options: minimum unused share of a commitment to alert (0.10 = 10% of the commitment unused, i.e. utilization below 90%)."
+  type        = number
+  default     = 0.10
+  validation {
+    condition     = var.cud_unused_min_pct > 0 && var.cud_unused_min_pct <= 1
+    error_message = "cud_unused_min_pct must be greater than 0 and at most 1."
+  }
+}
+
+variable "cud_unused_min_hourly" {
+  description = "Both options: minimum idle commitment fee in $/h to alert (cuts noise from small commitments). The daily check uses 24 x this per day. 0 = no minimum."
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.cud_unused_min_hourly >= 0
+    error_message = "cud_unused_min_hourly must be 0 or more."
+  }
+}
+
+variable "cud_unused_min_hours" {
+  description = "Real-time: hours the under-use must be sustained (in every 5-minute window) before the first alert."
+  type        = number
+  default     = 6
+  validation {
+    condition     = var.cud_unused_min_hours > 0
+    error_message = "cud_unused_min_hours must be greater than 0."
+  }
+}
+
+variable "cud_unused_followup_hours" {
+  description = "Real-time: sustained hours for the follow-up alert (rule UNUSED_COMMITMENT_PERSISTING_<n>H). Must be more than cud_unused_min_hours."
+  type        = number
+  default     = 24
+  validation {
+    condition     = var.cud_unused_followup_hours >= 1
+    error_message = "cud_unused_followup_hours must be at least 1."
+  }
+}
+
+variable "cud_unused_cooldown_hours" {
+  description = "Real-time: hours before the same commitment pool and rule can alert again."
+  type        = number
+  default     = 24
+  validation {
+    condition     = var.cud_unused_cooldown_hours >= 1
+    error_message = "cud_unused_cooldown_hours must be at least 1."
+  }
+}
+
+variable "cud_daily_settle_days" {
+  description = "Daily: evaluate the day that is this many days old (credits and fee offsets can arrive up to ~2 days late)."
+  type        = number
+  default     = 2
+  validation {
+    condition     = var.cud_daily_settle_days >= 1
+    error_message = "cud_daily_settle_days must be at least 1."
+  }
+}
+
+variable "cud_daily_trend_days" {
+  description = "Daily: number of settled days shown as the utilization trend in each alert."
+  type        = number
+  default     = 7
+  validation {
+    condition     = var.cud_daily_trend_days >= 1 && var.cud_daily_trend_days <= 31
+    error_message = "cud_daily_trend_days must be between 1 and 31."
+  }
+}
+
+variable "cud_daily_cooldown_days" {
+  description = "Daily: days before the same commitment pool can alert again (7 = at most a weekly reminder while it stays under-used)."
+  type        = number
+  default     = 7
+  validation {
+    condition     = var.cud_daily_cooldown_days >= 1
+    error_message = "cud_daily_cooldown_days must be at least 1."
+  }
+}
+
+variable "cud_slack_webhook_secret_id" {
+  description = "Daily: optional Secret Manager secret ID (same project) holding a separate FinOps channel webhook for CUD alerts. Empty = the daily FinOps webhook (ccm-daily-slack-webhook-<env>)."
+  type        = string
+  default     = ""
+}
+
+variable "cud_legacy_discount_1y" {
+  description = "Legacy spend-based CUDs only (before the new spend-based data model): 1-year discount used to turn dollar-based credits into commitment-fee dollars."
+  type        = number
+  default     = 0.28
+}
+
+variable "cud_legacy_discount_3y" {
+  description = "Legacy spend-based CUDs only: 3-year discount (see cud_legacy_discount_1y)."
+  type        = number
+  default     = 0.46
+}

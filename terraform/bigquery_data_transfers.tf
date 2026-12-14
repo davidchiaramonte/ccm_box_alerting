@@ -53,6 +53,8 @@ resource "google_bigquery_data_transfer_config" "call_anomaly_alerting_function"
       sp_anomaly_alert_function = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.sp_anomaly_alert_function"
       project_owner_mapping     = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.project_owner_mapping"
       sp_anomaly_alert_digest   = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.sp_anomaly_alert_digest"
+      sp_cud_utilization_digest = "${local.project_id}.${module.bigquery_infra["anomaly_detection"].dataset_id}.sp_cud_utilization_digest"
+      cud_daily_enabled         = var.cud_utilization_daily_alerts
     })
   }
 
@@ -60,6 +62,7 @@ resource "google_bigquery_data_transfer_config" "call_anomaly_alerting_function"
     google_bigquery_table.vw_unalerted_anomalies,
     google_bigquery_routine.sp_anomaly_alert_function,
     google_bigquery_routine.sp_anomaly_alert_digest,
+    google_bigquery_routine.sp_cud_utilization_digest,
     google_bigquery_table.project_owner_mapping,
     google_service_account_iam_member.bq_dts_agent_impersonation,
     google_project_iam_member.scheduler_roles,

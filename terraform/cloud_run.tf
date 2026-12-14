@@ -87,7 +87,12 @@ resource "google_cloud_run_v2_service" "anomaly_alert" {
       }
       env {
         name  = "SLACK_WEBHOOK_SECRET"
-        value = local.daily_slack_channel ? google_secret_manager_secret.daily_slack_webhook[0].id : ""
+        value = local.daily_webhook_needed ? google_secret_manager_secret.daily_slack_webhook[0].id : ""
+      }
+      env {
+        # Daily CUD utilization alerts: dedicated FinOps webhook (empty = SLACK_WEBHOOK_SECRET)
+        name  = "CUD_SLACK_WEBHOOK_SECRET"
+        value = local.cud_webhook_secret
       }
       env {
         name  = "SLACK_BOT_TOKEN_SECRET"

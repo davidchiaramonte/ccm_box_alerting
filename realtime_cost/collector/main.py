@@ -56,6 +56,8 @@ Environment variables
   SMTP_USER           Sender address for email
   CC_EMAILS           Extra email recipients (comma-separated)
   MAX_ALERTS_PER_RUN  Maximum alerts sent per notification (default 100), most urgent first
+  FINOPS_ONLY_RULES   Comma-separated rule prefixes sent to the FinOps channel only, never to owners
+                      (default UNUSED_COMMITMENT: commitments belong to FinOps, not to a project owner)
   ACCESS_TOKEN        Optional OAuth token (local testing); otherwise the metadata server is used
 """
 
@@ -484,8 +486,19 @@ def run_alerts(project, dataset, location, tok):
     for a in statuses:
       statuses[a].append("NO_CHANNEL")
 
+  # Rules for FinOps only (e.g. UNUSED_COMMITMENT): no owner DM or email, channel post only
+  finops_prefixes = tuple(p.strip() for p in env("FINOPS_ONLY_RULES", "UNUSED_COMMITMENT").split(",") if p.strip())
+
+  def finops_only(row):
+    return bool(finops_prefixes) and row[1].startswith(finops_prefixes)
+
   def owners_of(row):
+    if finops_only(row):
+      return []
     return [o.strip().lower() for o in row[4].split(",") if "@" in o]
+
+  def no_owner_status(row, channel):
+    return f"{channel}:FINOPS_ONLY" if finops_only(row) else f"{channel}:NO_OWNER"
 
   by_owner = {}
   for row in pending:
@@ -498,7 +511,7 @@ def run_alerts(project, dataset, location, tok):
     bot = SlackBot(bot_token) if bot_token else None
     for row in pending:
       if not owners_of(row):
-        statuses[row[0]].append("slack_dm:NO_OWNER")
+        statuses[row[0]].append(no_owner_status(row, "slack_dm"))
     for owner, rows in by_owner.items():
       n = len(rows)
       header = f":bell: *{n} cost alert{'s' if n > 1 else ''} on projects you own* (data through {data_through})"
@@ -528,7 +541,7 @@ def run_alerts(project, dataset, location, tok):
         statuses[r[0]].append(f"email:{result}")
     for row in pending:
       if not owners_of(row):
-        statuses[row[0]].append("email:NO_OWNER")
+        statuses[row[0]].append(no_owner_status(row, "email"))
 
   if "slack_channel" in channels:
     url = read_secret(env("SLACK_WEBHOOK_SECRET", ""), tok)
@@ -545,6 +558,11 @@ def run_alerts(project, dataset, location, tok):
       result = "NO_WEBHOOK"
     for p in pending:
       statuses[p[0]].append(f"slack_channel:{result}")
+  else:
+    # FinOps-only alerts have nowhere else to go: make that visible in notify_status
+    for p in pending:
+      if finops_only(p):
+        statuses[p[0]].append("slack_channel:NOT_CONFIGURED")
 
   final = {a: "; ".join(v) for a, v in statuses.items()}
   cases = " ".join("WHEN '%s' THEN '%s'" % (a, st.replace("'", "").replace("\\", "")[:300]) for a, st in final.items())

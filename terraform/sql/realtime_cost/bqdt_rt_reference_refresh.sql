@@ -29,12 +29,24 @@
                             (turns metric vCPUs into RAM usage)
      rt_ref_commitments     latest committed vCPUs / GiB per series x region ("Commitment v1:"
                             fee SKUs) for resource-CUD coverage
+     rt_ref_commitment_hourly  per matured hour x commitment pool: committed amount, eligible usage
+                            and utilization, for resource CUDs (vCPU / GiB) and spend-based CUDs
+                            ($/h of commitment fee), rule UNUSED_COMMITMENT
+     rt_ref_commitment_skus which SKUs consume each spend-based commitment pool (learned from the
+                            consumption model / dollar-based credits on usage rows)
      rt_ref_run_rate        median hourly gross per SKU over recent matured hours: used for
                             spend that has no metric driver
      rt_ref_hourly_history  matured hourly gross / net per project x SKU (alert baselines)
 
    [REVIEW REQUIRED - R1] v_matured_hours should match the accuracy track's
    maturing_after_hours (hours after which a usage hour is ~complete in the export).
+   [REVIEW REQUIRED - R9] Spend-based commitment pools are matched to their usage by name: the fee
+   SKU description and the usage rows' consumption_model.description (new spend-based CUD model)
+   or dollar-based credit name (legacy model), with words such as "Commitment", "CUD", "dollar
+   based" and the term removed (e.g. "Commitment: Compute Flexible CUDs" and "Compute Flexible
+   CUDs 1 Year" -> "compute flexible"). With a single spend pool, all spend-CUD usage is matched to
+   it. Check rt_ref_commitment_skus.match after the first refresh; unmatched pools are skipped by
+   the real-time rule (the daily settled report still covers them).
    ===================================================================================== */
 
 BEGIN
@@ -44,6 +56,19 @@ BEGIN
   DECLARE v_run_rate_hours INT64 DEFAULT 6;   -- matured hours for the run-rate median
   DECLARE v_frontier_slack INT64 DEFAULT 3;   -- hours before a service's newest billed hour that are still partial
   DECLARE v_now TIMESTAMP DEFAULT CURRENT_TIMESTAMP();
+  -- Legacy spend-based CUDs only (before the new spend-based data model): discount by term, used to
+  -- turn dollar-based credits (on-demand value) into commitment-fee dollars
+  DECLARE v_legacy_discount_1y FLOAT64 DEFAULT ${cud_legacy_discount_1y};
+  DECLARE v_legacy_discount_3y FLOAT64 DEFAULT ${cud_legacy_discount_3y};
+
+  -- Commitment pool name from a fee SKU description, consumption model or credit name
+  CREATE TEMP FUNCTION cud_pool_name(s STRING) AS (
+    TRIM(REGEXP_REPLACE(
+      REGEXP_REPLACE(LOWER(IFNULL(s, '')),
+        r'committed use discounts?|commitments?|\bcuds?\b|\bdiscounts?\b|dollar[ -]based|spend[ -]based|\bv1\b|\bfee\b|\bfor\b|\b[0-9]+[ -]?(years?|yr)\b|\bterm\b',
+        ' '),
+      r'[^a-z0-9]+', ' '))
+  );
 
   CREATE TEMP TABLE billing_hourly AS
   SELECT
@@ -57,7 +82,17 @@ BEGIN
     SUM(usage.amount_in_pricing_units) AS usage_amount,
     SUM(cost) AS gross_cost,
     SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE c.type = 'COMMITTED_USAGE_DISCOUNT')) AS cud_credits,
-    SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE IFNULL(c.type, '') != 'COMMITTED_USAGE_DISCOUNT')) AS other_credits
+    SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE IFNULL(c.type, '') != 'COMMITTED_USAGE_DISCOUNT')) AS other_credits,
+    -- Spend-based CUDs. New data model: covered usage is billed at the discounted price under a
+    -- non-default consumption model, and FEE_UTILIZATION_OFFSET credits offset the commitment fee by
+    -- the amount used. Legacy model: COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE credits on usage rows.
+    SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE c.type = 'FEE_UTILIZATION_OFFSET')) AS fee_offset_credits,
+    ANY_VALUE(IF(IFNULL(consumption_model.description, 'Default') NOT IN ('Default', ''), consumption_model.description, NULL)) AS spend_cud_model,
+    SUM(IF(IFNULL(consumption_model.description, 'Default') NOT IN ('Default', ''), cost, 0)) AS spend_cud_cost,
+    ANY_VALUE((SELECT ANY_VALUE(c.name) FROM UNNEST(credits) AS c WHERE c.type = 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE')) AS legacy_credit_name,
+    SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE c.type = 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE')) AS legacy_spend_credits,
+    SUM((SELECT IFNULL(SUM(c.amount * (1 - IF(REGEXP_CONTAINS(LOWER(c.name), r'\b3[ -]?years?\b'), v_legacy_discount_3y, v_legacy_discount_1y))), 0)
+         FROM UNNEST(credits) AS c WHERE c.type = 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE')) AS legacy_spend_fee_credits
   FROM `${billing_export}`
   WHERE _PARTITIONTIME >= TIMESTAMP_SUB(v_now, INTERVAL v_price_days + 2 DAY)
     AND usage_start_time >= TIMESTAMP_SUB(v_now, INTERVAL v_price_days + 1 DAY)
@@ -73,9 +108,18 @@ BEGIN
        AND NOT (r.price_driver IN ('gce_core', 'gce_ram')
                 AND REGEXP_CONTAINS(b.sku_description, r'(?i)spot|preemptible|sole tenancy|extended|commitment'))
     ) AS price_driver,
-    IF(b.service = 'Compute Engine', REGEXP_EXTRACT(b.sku_description, r'^(?:Commitment v1: )?([A-Z][0-9]+[A-Z]?)\b'), NULL) AS cud_series,
+    -- N1 commitments have no series in the fee SKU ("Commitment v1: Cpu in Americas for 1 Year")
+    IF(b.service = 'Compute Engine',
+       COALESCE(REGEXP_EXTRACT(b.sku_description, r'^(?:Commitment v1: )?([A-Z][0-9]+[A-Z]?)\b'),
+                IF(REGEXP_CONTAINS(b.sku_description, r'^Commitment v1: (Cpu|Ram) in '), 'N1', NULL)),
+       NULL) AS cud_series,
     REGEXP_CONTAINS(b.sku_description, r'(?i)custom') AS is_custom,
     STARTS_WITH(b.sku_description, 'Commitment v1:') AS is_commitment_fee,
+    -- Spend-based commitment fee: carries FEE_UTILIZATION_OFFSET credits (new model) or is named like
+    -- "Commitment: ..." / "Commitment - dollar based ..." (legacy model)
+    (NOT STARTS_WITH(b.sku_description, 'Commitment v1:')
+     AND (REGEXP_CONTAINS(b.sku_description, r'(?i)^commitment\s*(:|-\s*dollar)')
+          OR b.sku_id IN (SELECT sku_id FROM billing_hourly WHERE fee_offset_credits != 0))) AS is_spend_commitment_fee,
     CASE WHEN REGEXP_CONTAINS(LOWER(b.sku_description), r'\b(core|cpu)\b') THEN 'Core'
          WHEN REGEXP_CONTAINS(LOWER(b.sku_description), r'\bram\b') THEN 'Ram' END AS cud_resource
   FROM billing_hourly AS b;
@@ -146,6 +190,98 @@ BEGIN
     GROUP BY 1, 2, 3, 4
   )
   GROUP BY 1, 2, 3;
+
+  -- Which SKUs consume each spend-based commitment pool, and the factor that turns their gross cost
+  -- into commitment-fee dollars (new model: covered usage is already at the discounted price, 1.0;
+  -- legacy model: 1 - discount). Matched by pool name (caveat R9), or to the only pool there is.
+  CREATE OR REPLACE TABLE `${rt_dataset}.rt_ref_commitment_skus`
+  OPTIONS (description = 'SKUs that consume each spend-based commitment pool, learned from the billing export (refreshed hourly)')
+  AS
+  WITH pools AS (
+    SELECT DISTINCT CONCAT('SPEND|', cud_pool_name(c.sku_description)) AS pool_key
+    FROM sku_class AS c WHERE c.is_spend_commitment_fee
+  ),
+  usage_side AS (
+    SELECT sku_id, region, CONCAT('SPEND|', cud_pool_name(spend_cud_model)) AS usage_key, 1.0 AS live_factor
+    FROM billing_hourly WHERE spend_cud_model IS NOT NULL
+    GROUP BY 1, 2, 3
+    UNION ALL
+    SELECT sku_id, region, CONCAT('SPEND|', cud_pool_name(legacy_credit_name)) AS usage_key,
+           IFNULL(SAFE_DIVIDE(SUM(legacy_spend_fee_credits), SUM(legacy_spend_credits)), 1 - v_legacy_discount_1y)
+    FROM billing_hourly WHERE legacy_spend_credits != 0
+    GROUP BY 1, 2, 3
+  ),
+  single AS (
+    SELECT (SELECT COUNT(*) FROM pools) = 1 AND (SELECT COUNT(DISTINCT usage_key) FROM usage_side) = 1 AS is_single
+  )
+  SELECT p.pool_key, u.sku_id, u.region, ANY_VALUE(u.live_factor) AS live_factor,
+         IF(u.usage_key = p.pool_key, 'NAME', 'SINGLE_POOL') AS match, v_now AS refreshed_at
+  FROM pools AS p
+  CROSS JOIN single
+  JOIN usage_side AS u ON u.usage_key = p.pool_key OR single.is_single
+  GROUP BY p.pool_key, u.sku_id, u.region, match;
+
+  -- Commitment utilization per matured hour x pool (last 3 days), for rule UNUSED_COMMITMENT.
+  --   committed  resource: committed vCPUs / GiB; spend: commitment fee $/h
+  --   eligible   usage the commitment could cover, across ALL projects (billing-account sharing):
+  --              resource: vCPUs / GiB of the series x region (custom shapes included);
+  --              spend: gross $/h of the pool's SKUs x live_factor (overflow billed at on-demand
+  --              prices counts in full, which can only overstate use)
+  --   used       resource: LEAST(committed, eligible); spend: LEAST(committed, GREATEST(offset or
+  --              credit based use, eligible)) - credits can lag, so usage-based figures win when higher
+  CREATE OR REPLACE TABLE `${rt_dataset}.rt_ref_commitment_hourly`
+  OPTIONS (description = 'Commitment (resource and spend-based CUD) utilization per matured hour x pool, last 3 days (refreshed hourly)')
+  AS
+  WITH matured AS (
+    SELECT b.*, c.price_driver, c.cud_series, c.cud_resource, c.is_commitment_fee, c.is_spend_commitment_fee
+    FROM billing_hourly AS b JOIN sku_class AS c USING (service, sku_id, sku_description)
+    WHERE TIMESTAMP_DIFF(v_now, TIMESTAMP_ADD(b.usage_hour, INTERVAL 1 HOUR), MINUTE) / 60 >= v_matured_hours
+      AND b.usage_hour >= TIMESTAMP_SUB(v_now, INTERVAL 3 DAY)
+  ),
+  res_fee AS (
+    SELECT usage_hour, cud_series, cud_resource, region, SUM(usage_amount) AS committed, SUM(gross_cost) AS committed_cost
+    FROM matured WHERE is_commitment_fee AND cud_series IS NOT NULL AND cud_resource IS NOT NULL
+    GROUP BY 1, 2, 3, 4
+  ),
+  res_use AS (
+    SELECT usage_hour, cud_series, IF(price_driver = 'gce_core', 'Core', 'Ram') AS cud_resource, region, SUM(usage_amount) AS eligible
+    FROM matured WHERE price_driver IN ('gce_core', 'gce_ram') AND cud_series IS NOT NULL AND NOT is_commitment_fee
+    GROUP BY 1, 2, 3, 4
+  ),
+  spend_fee AS (
+    SELECT usage_hour, CONCAT('SPEND|', cud_pool_name(sku_description)) AS pool_key,
+           STRING_AGG(DISTINCT sku_description, ' + ' ORDER BY sku_description) AS label,
+           SUM(gross_cost) AS committed_cost, -SUM(fee_offset_credits) AS offset_used,
+           LOGICAL_AND(REGEXP_CONTAINS(sku_description, r'(?i)dollar[ -]based')) AND SUM(fee_offset_credits) = 0 AS is_legacy
+    FROM matured WHERE is_spend_commitment_fee
+    GROUP BY 1, 2
+  ),
+  spend_use AS (
+    SELECT m.usage_hour, s.pool_key,
+           SUM(m.gross_cost * s.live_factor) AS eligible,
+           -SUM(m.legacy_spend_fee_credits) AS legacy_used
+    FROM matured AS m JOIN `${rt_dataset}.rt_ref_commitment_skus` AS s USING (sku_id, region)
+    GROUP BY 1, 2
+  )
+  SELECT f.usage_hour, 'RESOURCE' AS commitment_type, 'RESOURCE' AS pricing_model,
+         CONCAT('RESOURCE|', f.cud_series, '|', f.cud_resource, '|', f.region) AS pool_key,
+         CONCAT(f.cud_series, IF(f.cud_resource = 'Core', ' vCPU', ' RAM')) AS label,
+         f.cud_series, f.cud_resource, f.region, IF(f.cud_resource = 'Core', 'vCPU', 'GiB') AS unit,
+         f.committed, f.committed_cost, LEAST(f.committed, IFNULL(u.eligible, 0)) AS used, IFNULL(u.eligible, 0) AS eligible,
+         TRUE AS has_live_map, v_now AS refreshed_at
+  FROM res_fee AS f
+  LEFT JOIN res_use AS u USING (usage_hour, cud_series, cud_resource, region)
+  WHERE f.committed > 0
+  UNION ALL
+  SELECT f.usage_hour, 'SPEND', IF(f.is_legacy, 'SPEND_LEGACY', 'SPEND_NEW'), f.pool_key, f.label,
+         CAST(NULL AS STRING), CAST(NULL AS STRING), 'global', '$/h',
+         f.committed_cost, f.committed_cost,
+         LEAST(f.committed_cost, GREATEST(IF(f.is_legacy, IFNULL(u.legacy_used, 0), f.offset_used), IFNULL(u.eligible, 0))),
+         IFNULL(u.eligible, 0),
+         f.pool_key IN (SELECT pool_key FROM `${rt_dataset}.rt_ref_commitment_skus`), v_now
+  FROM spend_fee AS f
+  LEFT JOIN spend_use AS u USING (usage_hour, pool_key)
+  WHERE f.committed_cost > 0;
 
   -- Run rate per SKU: median hourly gross over v_run_rate_hours hours (absent hours count as 0;
   -- same method as the accuracy track's run-rate floor). The window ends at the matured boundary

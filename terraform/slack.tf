@@ -13,6 +13,8 @@
 locals {
   daily_slack_dm      = contains(var.daily_alert_channels, "slack_dm")
   daily_slack_channel = contains(var.daily_alert_channels, "slack_channel")
+  # The daily FinOps webhook is also used by the daily CUD utilization alerts (unless cud_slack_webhook_secret_id)
+  daily_webhook_needed = local.daily_slack_channel || (var.cud_utilization_daily_alerts && var.cud_slack_webhook_secret_id == "")
   rt_slack_dm         = local.rt_alerts_enabled == 1 && contains(var.realtime_alert_channels, "slack_dm")
   rt_email            = local.rt_alerts_enabled == 1 && contains(var.realtime_alert_channels, "email")
   slack_bot_needed    = local.daily_slack_dm || local.rt_slack_dm
@@ -29,7 +31,7 @@ resource "google_secret_manager_secret" "slack_bot_token" {
 }
 
 resource "google_secret_manager_secret" "daily_slack_webhook" {
-  count     = local.daily_slack_channel ? 1 : 0
+  count     = local.daily_webhook_needed ? 1 : 0
   project   = local.project_id
   secret_id = "ccm-daily-slack-webhook-${var.environment}"
   labels    = { environment = var.environment, component = "alerting" }
@@ -48,7 +50,7 @@ resource "google_secret_manager_secret_iam_member" "cloudrun_slack_bot" {
 }
 
 resource "google_secret_manager_secret_iam_member" "cloudrun_daily_webhook" {
-  count     = local.daily_slack_channel ? 1 : 0
+  count     = local.daily_webhook_needed ? 1 : 0
   project   = local.project_id
   secret_id = google_secret_manager_secret.daily_slack_webhook[0].secret_id
   role      = "roles/secretmanager.secretAccessor"

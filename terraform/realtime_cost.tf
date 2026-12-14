@@ -14,7 +14,12 @@ locals {
   rt_dataset_fqn      = "${local.project_id}.${var.realtime_dataset_id}"
   rt_billing_export   = "${var.raw_billing_project_id}.${var.raw_billing_dataset_name}.${var.raw_billing_table_name}"
   rt_metrics_projects = length(var.realtime_metrics_projects) > 0 ? var.realtime_metrics_projects : [local.project_id]
-  rt_sql_vars         = { rt_dataset = local.rt_dataset_fqn, billing_export = local.rt_billing_export }
+  rt_sql_vars         = {
+    rt_dataset             = local.rt_dataset_fqn
+    billing_export         = local.rt_billing_export
+    cud_legacy_discount_1y = var.cud_legacy_discount_1y
+    cud_legacy_discount_3y = var.cud_legacy_discount_3y
+  }
   rt_image            = "${var.region}-docker.pkg.dev/${local.project_id}/${var.gar_repository_name}/${var.realtime_collector_image_name}:latest"
   rt_labels           = { environment = var.environment, component = "realtime-cost" }
 }
@@ -444,7 +449,16 @@ resource "google_cloud_scheduler_job" "rt_collector" {
 locals {
   rt_alerts_enabled   = var.enable_realtime_cost && var.enable_realtime_alerts ? 1 : 0
   rt_owner_mapping    = var.realtime_owner_mapping_table != "" ? var.realtime_owner_mapping_table : "${local.project_id}.${local.dataset_configs.anomaly_detection.dataset_id}.project_owner_mapping"
-  rt_alert_sql_vars   = merge(local.rt_sql_vars, { owner_mapping_table = local.rt_owner_mapping })
+  rt_alert_sql_vars   = merge(local.rt_sql_vars, {
+    owner_mapping_table = local.rt_owner_mapping
+    # UNUSED_COMMITMENT thresholds (written to rt_alert_settings by the rt_alert_tables job)
+    cud_unused_enabled          = var.cud_unused_realtime_alerts ? "TRUE" : "FALSE"
+    cud_unused_min_pct          = var.cud_unused_min_pct
+    cud_unused_min_hourly       = var.cud_unused_min_hourly
+    cud_unused_min_minutes      = floor(var.cud_unused_min_hours * 60)
+    cud_unused_followup_minutes = floor(var.cud_unused_followup_hours * 60)
+    cud_unused_cooldown_hours   = floor(var.cud_unused_cooldown_hours)
+  })
 }
 
 resource "google_bigquery_job" "rt_alert_tables" {

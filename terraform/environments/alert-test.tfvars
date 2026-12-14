@@ -48,3 +48,16 @@ enable_recommendations_in_alerts = false # true = add active Recommender recomme
 # daily_alert_channels             = ["email"]
 # realtime_alert_channels          = ["slack_channel"]
 # realtime_notify_interval_minutes = 60
+
+# CUD under-utilization alerts (FinOps channel only; owners are not notified). Fires when usage stays below a
+# commitment (resource CUDs and spend-based / flex CUDs) so FinOps can move workloads onto it, right-size, or
+# lower flex CUD amounts. Two options, enable either or both:
+#   cud_unused_realtime_alerts   = real-time early warning, rule UNUSED_COMMITMENT (needs enable_realtime_alerts
+#                                  and "slack_channel" in realtime_alert_channels)
+#   cud_utilization_daily_alerts = daily check on settled billing (exact), after each daily alert run
+# cud_unused_realtime_alerts   = false
+# cud_utilization_daily_alerts = false
+# cud_unused_min_pct           = 0.10
+# cud_unused_min_hourly        = 0
+# cud_unused_min_hours         = 6
+# cud_unused_followup_hours    = 24

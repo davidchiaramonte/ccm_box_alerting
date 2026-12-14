@@ -55,4 +55,14 @@ FROM
 -- Returns {"status": "SKIPPED"} when daily_alert_channels has no Slack channel. CURRENT_TIMESTAMP() keeps
 -- BigQuery from caching the call.
 SELECT `${sp_anomaly_alert_digest}`(CAST(CURRENT_TIMESTAMP() AS STRING)) AS slack_digest;
+%{ if cud_daily_enabled ~}
+
+-- 5. Daily CUD utilization (settled billing, FinOps channel only; cud_utilization_daily_alerts). Runs the check and
+-- posts new alerts in ONE call. Its own block: a failure here never affects the anomaly alerts above.
+BEGIN
+  SELECT `${sp_cud_utilization_digest}`(CAST(CURRENT_TIMESTAMP() AS STRING)) AS cud_utilization_digest;
+EXCEPTION WHEN ERROR THEN
+  SELECT CONCAT('CUD utilization digest failed: ', @@error.message) AS cud_utilization_digest;
+END;
+%{ endif ~}
 END;

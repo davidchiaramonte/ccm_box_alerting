@@ -70,6 +70,29 @@ The daily anomaly alert must run **after** the CCM pipeline has refreshed `proje
 - **Box setup (default in `prod.tfvars` / `nonprod.tfvars`): triggered by the CCM pipeline.** Terraform creates the procedure `anomaly_detection.sp_run_daily_alerting()` (the same SQL as the daily scheduled query). In the CCM tfvars, set `post_pipeline_procedures = ["<project>.anomaly_detection.sp_run_daily_alerting"]`; here, `daily_alert_schedule = null`. Alerts then go out as soon as each pipeline run finishes, whatever triggered it (Dataform schedule, CI/CD, Data Transfer Service). The outcome is logged on the CCM run's `process_msg` in `billing_process` (`sp_run_daily_alerting: OK` or `FAILED (<error>)`); a failed alert run never fails the CCM run, so check `process_msg` (or alert on `FAILED`) to catch it. Terraform grants the CCM Dataform service account read access to `anomaly_detection` and use of the remote-function connection.
 - **Fallback (only if the CCM pipeline can't call it): fixed schedule.** `daily_alert_schedule` (default `every day 12:00`, UTC; BigQuery Data Transfer schedules don't follow daylight saving) runs the alert at a fixed time. With the CCM default of 03:00 local (10:00-11:00 UTC for Pacific time), 12:00 UTC leaves a 1-2 hour buffer. The previous default was 04:00 UTC, which only worked with an evening pipeline schedule.
 
+## Optional: CUD under-utilization alerts (FinOps channel only)
+
+Alerts when spend drops (shutdowns, right-sizing, migrations) and usage falls below committed use discounts, so the commitment is paid for but unused. It covers resource CUDs (vCPU / RAM per machine series × region) and spend-based CUDs (for example Compute Flexible CUDs, new and legacy billing models), billing-account wide. Alerts go **only** to the FinOps channel, because FinOps owns the commitments; project owners aren't messaged. Each alert suggests options (move eligible workloads onto the commitment, check CUD sharing, right-size at renewal, or lower flex CUD dollars at the next purchase), and FinOps decides.
+
+| Option | Variable | How it works |
+| :--- | :--- | :--- |
+| Daily, settled (exact) | `cud_utilization_daily_alerts = true` | `anomaly_detection.vw_cud_utilization_daily` computes utilization per day × commitment pool from the raw billing export (hour by hour: committed vs. covered usage for resource CUDs; fee + `FEE_UTILIZATION_OFFSET` for spend-based CUDs). At the end of each daily run, `sp_run_daily_alerting` calls the remote function `sp_cud_utilization_digest`. Cloud Run then runs `sp_cud_utilization_alerts`, logs new alerts in `cud_utilization_alert_log` and posts **one** combined message to the FinOps channel (`ccm-daily-slack-webhook-<env>`, or `cud_slack_webhook_secret_id`). A failure here never affects the anomaly alerts. |
+| Real-time early warning (estimated) | `cud_unused_realtime_alerts = true` (with `enable_realtime_alerts`) | Rule `UNUSED_COMMITMENT` in the real-time pipeline; see [realtime_cost/README.md](realtime_cost/README.md). Combined with the other real-time alerts in the FinOps channel post (`ccm-rt-slack-webhook-<env>`). |
+
+Thresholds (tfvars, applied to both options where relevant):
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `cud_unused_min_pct` | `0.10` | Alert when ≥ 10% of a commitment is unused (utilization below 90%) |
+| `cud_unused_min_hourly` | `0` | Minimum idle commitment fee in \$/hour (daily: 24 × this per day) |
+| `cud_unused_min_hours` / `cud_unused_followup_hours` | `6` / `24` | Real-time: sustained hours before the first alert / the follow-up |
+| `cud_unused_cooldown_hours` | `24` | Real-time repeat suppression per pool and rule |
+| `cud_daily_settle_days` | `2` | Daily: evaluate the day that is 2 days old (credits and offsets arrive late) |
+| `cud_daily_trend_days` / `cud_daily_cooldown_days` | `7` / `7` | Daily: days of trend shown / at most one alert per pool per week |
+| `cud_legacy_discount_1y` / `_3y` | `0.28` / `0.46` | Legacy spend-based model only: discounts used to value dollar-based credits |
+
+The view is always created (it costs nothing until queried) and works for dashboards too. Each daily run scans only commitment-fee rows and rows that received commitment credits, over the last ~14 days of the export. Caveats C1 and C2 are in the view's SQL header.
+
 ## Optional: Real-time cost (5-minute estimates)
 
 Set `enable_realtime_cost = true` to deploy a Cloud Run job (every 5 minutes) that turns Cloud Monitoring usage metrics into cost estimates priced from your own billing export. It covers GCE, GKE (including a namespace split), Bigtable, Pub/Sub, VM egress and Cloud NAT, and carries all other spend at its recent run rate.
