@@ -19,6 +19,8 @@ locals {
     billing_export         = local.rt_billing_export
     cud_legacy_discount_1y = var.cud_legacy_discount_1y
     cud_legacy_discount_3y = var.cud_legacy_discount_3y
+    matured_hours          = var.realtime_matured_hours
+    settled_hours          = var.realtime_settled_hours
   }
   rt_image            = "${var.region}-docker.pkg.dev/${local.project_id}/${var.gar_repository_name}/${var.realtime_collector_image_name}:latest"
   rt_labels           = { environment = var.environment, component = "realtime-cost" }

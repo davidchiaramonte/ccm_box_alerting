@@ -22,10 +22,10 @@
                             sp_rt_snapshot_hourly (file 10, as estimated at the time) plus live
                             estimates for complete hours after the latest snapshot
    vw_rt_validation_hourly  compares those hours with what the billing export shows once the hour
-                            has matured (>= 12 h old by default): gross and net, by service and
+                            has matured (>= realtime_matured_hours old): gross and net, by service and
                             in total. Run ad hoc; it scans ~9 days of the export.
 
-   [REVIEW REQUIRED - R1] Billing totals for hours younger than ~48 h can still move (late
+   [REVIEW REQUIRED - R1] Billing totals for hours younger than realtime_settled_hours can still move (late
    credits), so compare gross first; use net once hours are settled.
    ===================================================================================== */
 
@@ -45,7 +45,7 @@ bill AS (
   FROM `${billing_export}`
   WHERE _PARTITIONTIME >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 DAY)
     AND usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 9 DAY)
-    AND usage_start_time <  TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 13 HOUR)
+    AND usage_start_time <  TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${matured_hours + 1} HOUR)
     AND IFNULL(cost_type, 'regular') != 'tax'
   GROUP BY 1, 2
 ),
@@ -55,7 +55,7 @@ j AS (
          IFNULL(b.bill_gross, 0) AS bill_gross, IFNULL(b.bill_net, 0) AS bill_net
   FROM rt FULL OUTER JOIN bill AS b USING (usage_hour, service)
   WHERE COALESCE(rt.usage_hour, b.usage_hour) IN (SELECT usage_hour FROM rt)
-    AND COALESCE(rt.usage_hour, b.usage_hour) < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 13 HOUR)
+    AND COALESCE(rt.usage_hour, b.usage_hour) < TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${matured_hours + 1} HOUR)
 )
 SELECT usage_hour, service, rt_gross, bill_gross, rt_net, bill_net, rt_metric_gross,
        SAFE_DIVIDE(rt_gross - bill_gross, ABS(bill_gross)) AS gross_pct_error,

@@ -35,7 +35,7 @@
 
 BEGIN
   DECLARE v_train_days      INT64   DEFAULT 35;
-  DECLARE v_settled_hours   INT64   DEFAULT 48;
+  DECLARE v_settled_hours   INT64   DEFAULT ${settled_hours};  -- realtime_settled_hours
   DECLARE v_max_series      INT64   DEFAULT 500;
   DECLARE v_min_avg_hourly  FLOAT64 DEFAULT 0.01;
   DECLARE v_end   TIMESTAMP DEFAULT TIMESTAMP_SUB(TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), HOUR), INTERVAL v_settled_hours HOUR);

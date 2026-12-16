@@ -35,7 +35,8 @@
    is_settled = the day is at least ${settle_days} days old (credits and offsets can arrive late).
 
    [REVIEW REQUIRED - C1] GPU, local SSD and other commitments without a vCPU / RAM resource are not
-   covered. Memory-optimized and other fee SKUs without a machine series are skipped.
+   covered. C2 ("Compute optimized") commitments are mapped to C2; memory-optimized and other fee SKUs
+   without a machine series are skipped (never treated as spend-based).
    [REVIEW REQUIRED - C2] Legacy spend-based figures assume the default flex discounts; set
    cud_legacy_discount_1y / _3y if the account has different terms.
    ===================================================================================== */
@@ -69,12 +70,16 @@ classified AS (
   SELECT b.*,
     IF(b.service = 'Compute Engine',
        COALESCE(REGEXP_EXTRACT(b.sku_description, r'^(?:Commitment v1: )?([A-Z][0-9]+[A-Z]?)\b'),
-                IF(REGEXP_CONTAINS(b.sku_description, r'^Commitment v1: (Cpu|Ram) in '), 'N1', NULL)),
+                IF(REGEXP_CONTAINS(b.sku_description, r'^Commitment v1: (Cpu|Ram) in '), 'N1', NULL),
+                -- C2 SKUs have no series prefix ("Compute optimized Core running in ...", fee
+                -- "Commitment: Compute optimized Core running in ... for 1 Year")
+                IF(REGEXP_CONTAINS(b.sku_description, r'(?i)^(?:Commitment: )?Compute optimized (Core|Ram) running in '), 'C2', NULL)),
        NULL) AS cud_series,
     CASE WHEN REGEXP_CONTAINS(LOWER(b.sku_description), r'\b(core|cpu)\b') THEN 'Core'
          WHEN REGEXP_CONTAINS(LOWER(b.sku_description), r'\bram\b') THEN 'Ram' END AS cud_resource,
-    STARTS_WITH(b.sku_description, 'Commitment v1:') AS is_resource_fee,
-    (NOT STARTS_WITH(b.sku_description, 'Commitment v1:')
+    -- Resource fee: "Commitment v1: ...", or the older "Commitment: <family> Core|Ram running in ..." naming (C2)
+    (STARTS_WITH(b.sku_description, 'Commitment v1:') OR REGEXP_CONTAINS(b.sku_description, r'(?i)^Commitment: .+ (Core|Ram) running in ')) AS is_resource_fee,
+    (NOT (STARTS_WITH(b.sku_description, 'Commitment v1:') OR REGEXP_CONTAINS(b.sku_description, r'(?i)^Commitment: .+ (Core|Ram) running in '))
      AND (REGEXP_CONTAINS(b.sku_description, r'(?i)^commitment\s*(:|-\s*dollar)')
           OR LOGICAL_OR(b.fee_offset != 0) OVER (PARTITION BY b.sku_id))) AS is_spend_fee
   FROM base AS b

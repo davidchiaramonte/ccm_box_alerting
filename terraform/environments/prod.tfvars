@@ -34,6 +34,8 @@ enable_recommendations_in_alerts = false # true = add active Recommender recomme
 # enable_realtime_cost      = true
 # realtime_metrics_projects = ["<metrics-scope-project>"]   # or a list of projects
 # enable_realtime_alerts    = true   # then add the Slack webhook URL to secret ccm-rt-slack-webhook-<env>
+realtime_matured_hours = 24  # Box calibration (P0-2): gross 78% visible at 12 h, 97.6% at 24 h
+realtime_settled_hours = 36  # Box calibration (P0-2/P0-3): net 99.7% final at 36 h; resource-CUD credits 99.9% at 24 h
 
 # Daily anomaly alert timing (UTC). It must run after the CCM pipeline (default 03:00 local = 10:00-11:00 UTC for
 # Pacific time). Preferred: have the CCM pipeline call it as soon as it finishes by setting, in the CCM tfvars,

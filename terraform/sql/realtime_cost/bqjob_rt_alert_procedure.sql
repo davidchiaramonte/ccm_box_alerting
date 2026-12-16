@@ -51,7 +51,7 @@
                             hour that the collector also covered count as "not idle".
 
    [REVIEW REQUIRED - A1] Thresholds: rt_alert_settings.
-   [REVIEW REQUIRED - A2] Baselines come from matured billing hours (>= 12 h old); real-time
+   [REVIEW REQUIRED - A2] Baselines come from matured billing hours (>= realtime_matured_hours old); real-time
    estimates and billing can differ by a few percent (see vw_rt_validation_hourly), which the
    absolute $/h minimums are there to absorb.
    [REVIEW REQUIRED - A3] Suggested commitment = average vCPUs / GiB above commitments over the
@@ -81,7 +81,9 @@ BEGIN
   -- Last 48 h of 5-minute estimates (one scan of the view)
   CREATE TEMP TABLE rt5 AS
   SELECT *,
-         IF(price_driver IN ('gce_core', 'gce_ram'), REGEXP_EXTRACT(sku_description, r'^([A-Z][0-9]+[A-Z]?)\b'), NULL) AS cud_series
+         IF(price_driver IN ('gce_core', 'gce_ram'),
+            COALESCE(REGEXP_EXTRACT(sku_description, r'^([A-Z][0-9]+[A-Z]?)\b'),
+                     IF(REGEXP_CONTAINS(sku_description, r'(?i)^Compute optimized (Core|Ram) running in '), 'C2', NULL)), NULL) AS cud_series
   FROM `${rt_dataset}.rt_cost_5min_project_sku`
   WHERE window_start > TIMESTAMP_SUB(v_last, INTERVAL 48 HOUR) AND window_start <= v_last;
 

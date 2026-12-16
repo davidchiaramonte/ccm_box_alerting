@@ -22,10 +22,10 @@
                             sp_rt_snapshot_hourly (file 10, as estimated at the time) plus live
                             estimates for complete hours after the latest snapshot
    vw_rt_validation_hourly  compares those hours with what the billing export shows once the hour
-                            has matured (>= 12 h old by default): gross and net, by service and
+                            has matured (>= realtime_matured_hours old): gross and net, by service and
                             in total. Run ad hoc; it scans ~9 days of the export.
 
-   [REVIEW REQUIRED - R1] Billing totals for hours younger than ~48 h can still move (late
+   [REVIEW REQUIRED - R1] Billing totals for hours younger than realtime_settled_hours can still move (late
    credits), so compare gross first; use net once hours are settled.
    ===================================================================================== */
 

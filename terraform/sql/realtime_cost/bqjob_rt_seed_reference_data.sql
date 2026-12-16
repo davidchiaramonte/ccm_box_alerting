@@ -21,9 +21,9 @@ MERGE `${rt_dataset}.rt_driver_sku_rules` AS t
 USING (
   SELECT * FROM UNNEST([
     STRUCT('gce_core' AS price_driver, r'^Compute Engine$' AS service_regex,
-           r'^[A-Z][0-9]+[A-Z]? .*instance core' AS sku_description_regex,
+           r'^([A-Z][0-9]+[A-Z]? .*instance core|compute optimized core running in)' AS sku_description_regex,
            'Matched to machine series + region; excludes spot/preemptible/sole-tenant' AS notes),
-    ('gce_ram', r'^Compute Engine$', r'^[A-Z][0-9]+[A-Z]? .*instance ram', 'Matched to machine series + region'),
+    ('gce_ram', r'^Compute Engine$', r'^([A-Z][0-9]+[A-Z]? .*instance ram|compute optimized ram running in)', 'Matched to machine series + region'),
     ('autopilot_cpu', r'^Kubernetes Engine$', r'autopilot.*(cpu|vcpu)', 'GKE Autopilot pod vCPU requests [untested]'),
     ('autopilot_memory', r'^Kubernetes Engine$', r'autopilot.*(memory|ram)', 'GKE Autopilot pod memory requests [untested]'),
     ('bigtable_node', r'^Cloud Bigtable$', r'node', 'Bigtable node-hours'),
@@ -37,6 +37,10 @@ USING (
   ])
 ) AS s
 ON t.price_driver = s.price_driver
+-- Upgrade the shipped gce_core / gce_ram patterns (C2 SKUs added); customized rows are left alone
+WHEN MATCHED AND t.price_driver IN ('gce_core', 'gce_ram')
+  AND t.sku_description_regex IN (r'^[A-Z][0-9]+[A-Z]? .*instance core', r'^[A-Z][0-9]+[A-Z]? .*instance ram') THEN
+  UPDATE SET sku_description_regex = s.sku_description_regex
 WHEN NOT MATCHED THEN INSERT ROW;
 
 MERGE `${rt_dataset}.rt_fallback_prices` AS t

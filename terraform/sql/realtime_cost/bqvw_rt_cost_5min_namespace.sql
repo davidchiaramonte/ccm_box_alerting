@@ -56,7 +56,8 @@ cluster_cores AS (
 series_cost AS (
   -- metered vCPU / RAM cost per project x region x series (matched back via the SKU description)
   SELECT p.window_start, p.project_id, p.region,
-         REGEXP_EXTRACT(p.sku_description, r'^([A-Z][0-9]+[A-Z]?)\b') AS series,
+         COALESCE(REGEXP_EXTRACT(p.sku_description, r'^([A-Z][0-9]+[A-Z]?)\b'),
+                  IF(REGEXP_CONTAINS(p.sku_description, r'(?i)^Compute optimized (Core|Ram) running in '), 'C2', NULL)) AS series,
          REGEXP_CONTAINS(p.sku_description, r'(?i)custom') AS is_custom,
          SUM(IF(p.price_driver = 'gce_core', p.gross_cost, 0)) AS core_gross,
          SUM(IF(p.price_driver = 'gce_core', p.est_net_cost, 0)) AS core_net,

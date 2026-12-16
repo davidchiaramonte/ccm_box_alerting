@@ -265,6 +265,26 @@ variable "realtime_sample_ttl_days" {
   default     = 35
 }
 
+variable "realtime_matured_hours" {
+  description = "Real-time path: billing hours at least this old count as complete (prices, run rates, alert baselines, CUD utilization). Set to the age at which ~97% of gross cost is in your export (Cost Nowcast file 00 / calibration P0-2: maturing_after_hours)."
+  type        = number
+  default     = 12
+  validation {
+    condition     = var.realtime_matured_hours >= 3 && var.realtime_matured_hours <= 72
+    error_message = "realtime_matured_hours must be between 3 and 72."
+  }
+}
+
+variable "realtime_settled_hours" {
+  description = "Real-time path: billing hours at least this old have final credits (credit and net ratios, hourly ARIMA training). Set to the age at which net cost is ~99.5% final, and no lower than when resource-CUD credits are ~99% visible (calibration P0-2 / P0-3: settled_after_hours)."
+  type        = number
+  default     = 48
+  validation {
+    condition     = var.realtime_settled_hours >= var.realtime_matured_hours && var.realtime_settled_hours <= 168
+    error_message = "realtime_settled_hours must be at least realtime_matured_hours and at most 168."
+  }
+}
+
 variable "enable_realtime_alerts" {
   description = "Evaluate real-time alert rules after each collector run and post new alerts to Slack (needs enable_realtime_cost)"
   type        = bool

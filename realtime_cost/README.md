@@ -25,11 +25,11 @@ Views: vw_rt_samples -> vw_rt_driver_usage -> rt_cost_5min_project_sku -> rt_cos
 - If one metric fails, it is logged and the other metrics still load.
 
 **Pricing is learned from the billing export** (refreshed hourly):
-- **Unit price** = cost ÷ usage per project × SKU × region, over matured hours (≥ 12 h old) in the last 7 days. These are your own effective prices, so no pricing export or price list is needed.
+- **Unit price** = cost ÷ usage per project × SKU × region, over matured hours (≥ `realtime_matured_hours`, default 12 h) in the last 7 days. These are your own effective prices, so no pricing export or price list is needed.
 - **Net** = gross × that SKU's settled net/gross ratio.
 - **CUD-eligible vCPU/RAM** gets resource-CUD coverage: `min(1, committed ÷ live eligible usage)` per machine series × region. Committed quantities come from `Commitment v1:` fee SKUs. The uncovered part is reported as `uncovered_on_demand_cost`, the near-real-time spend-CUD signal.
 
-**Spend without a metric driver** (fixed network SKUs, disks, licences, other services) is carried at its recent hourly run rate, so window totals cover all spend. The run-rate window is the 6 hours ending at the matured boundary (12 h ago), or 3 h before that service's newest billed hour if the export is running late. That way a billing-export delay or stall can't zero the run rates.
+**Spend without a metric driver** (fixed network SKUs, disks, licences, other services) is carried at its recent hourly run rate, so window totals cover all spend. The run-rate window is the 6 hours ending at the matured boundary (`realtime_matured_hours` ago), or 3 h before that service's newest billed hour if the export is running late. That way a billing-export delay or stall can't zero the run rates.
 
 | Driver | Metric | Priced as |
 | :--- | :--- | :--- |
@@ -117,17 +117,17 @@ GROUP BY rule ORDER BY alerts DESC;
 
 | ID | Caveat |
 | :--- | :--- |
-| **R1** | `v_matured_hours` (12) in `bqdt_rt_reference_refresh.sql` should match the age at which your export is about 97% complete. Measure it with the Cost Nowcast example's file 00. |
+| **R1** | `realtime_matured_hours` (default 12) should match the age at which your export is about 97% complete, and `realtime_settled_hours` (default 48) the age at which net cost is final. Measure both with the Cost Nowcast example's file 00 (or the calibration workbook, P0-2/P0-3). |
 | **R2** | Spot / preemptible VMs are counted as on-demand vCPUs, because the metric doesn't expose the provisioning model. RAM uses a learned GiB-per-vCPU ratio, or 4 GiB if that series was never seen in billing. |
 | **R3** | Egress classes are inferred from `remote_location_type` / `remote_zone`. Same-zone, Google-internal and unknown destinations are treated as free. `vm_flow` metrics are sampled estimates. Load balancer and Interconnect egress fall under run rate. |
 | **R4** | `rt_fallback_prices` holds approximate list prices, used only when billing has no price yet. A free tier makes the learned price 0, so the estimate is 0 too, matching the bill until the tier runs out. SKU wording for inter-region egress varies; check `rt_driver_sku_rules`. |
 | **R5** | The 5-minute views expand run-rate SKUs over every window of the last 8 days, so filter on `window_start`. Materialize hourly rollups for long lookbacks. |
 | **R6** | The namespace view covers node vCPU/RAM (Standard) and pod requests (Autopilot) only. Cluster fees, boot disks and network stay in the project × SKU view. Autopilot handling hasn't been tested on a live cluster. |
 | **A1** | Default alert thresholds are starting points for a large account (for example \$10/hour minimum jump). Tune them after a week of events. |
-| **A2** | Baselines come from matured billing hours (≥ 12 h old). Real-time estimates and billing can differ by a few percent; the absolute \$/hour minimums absorb that. |
+| **A2** | Baselines come from matured billing hours (≥ `realtime_matured_hours` old). Real-time estimates and billing can differ by a few percent; the absolute \$/hour minimums absorb that. |
 | **A3** | The suggested commitment is the average vCPUs / GiB above commitments while the overage lasted. Confirm the usage is persistent, and right-size, before buying. |
 | **A4** | The hourly ARIMA model covers the top 500 project × service series by spend that have at least 14 days of history (35-day training window). Training cost grows with series × hours, so check the daily job's slot time. Series with very steady history get very narrow bounds; the \$/hour minimum keeps that from becoming noise. |
 | **R8** | Cloud Monitoring keeps reporting a deleted resource for a few minutes, so short-lived or just-deleted resources are over-counted by up to about 15 minutes (sandbox Bigtable: 4.33 vs. 3.91 node-hours billed). |
 | **R7** | Spend starting in a SKU with no metric driver (for example a new service) only shows up once its run rate matures, which takes about 12 hours. Rule-based alerts on the accuracy track cover that gap. |
 | **R9** | Spend-based commitment pools are matched to their usage by name: the fee SKU description vs. the usage rows' `consumption_model.description` (new spend-based model) or dollar-based credit name (legacy), with words like "Commitment", "CUD", "dollar based" and the term removed. With a single spend pool, all spend-CUD usage is matched to it. Check `rt_ref_commitment_skus.match` after the first refresh; unmatched pools are skipped by the real-time rule but still covered by the daily settled check. The billing export must include `consumption_model` (standard and detailed exports do). |
-| **A5** | `UNUSED_COMMITMENT` is an early warning; `anomaly_detection.vw_cud_utilization_daily` (settled billing) has the exact figures. Projects outside `realtime_metrics_projects` are assumed flat since the reference hour. A commitment that starts or ends within the last ~12 hours only shows up once a matured billing hour includes it. N1 commitments (fee SKUs without a series, "Commitment v1: Cpu in …") are mapped to N1; GPU, local SSD and memory-optimized commitments aren't covered. |
+| **A5** | `UNUSED_COMMITMENT` is an early warning; `anomaly_detection.vw_cud_utilization_daily` (settled billing) has the exact figures. Projects outside `realtime_metrics_projects` are assumed flat since the reference hour. A commitment that starts or ends within the last ~12 hours only shows up once a matured billing hour includes it. N1 commitments (fee SKUs without a series, "Commitment v1: Cpu in …") are mapped to N1, and C2 ("Compute optimized") commitments to C2; GPU, local SSD and memory-optimized commitments aren't covered. |

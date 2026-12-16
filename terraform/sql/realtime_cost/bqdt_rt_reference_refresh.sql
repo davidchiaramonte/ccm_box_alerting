@@ -38,8 +38,9 @@
                             spend that has no metric driver
      rt_ref_hourly_history  matured hourly gross / net per project x SKU (alert baselines)
 
-   [REVIEW REQUIRED - R1] v_matured_hours should match the accuracy track's
-   maturing_after_hours (hours after which a usage hour is ~complete in the export).
+   [REVIEW REQUIRED - R1] v_matured_hours / v_settled_hours come from the Terraform variables
+   realtime_matured_hours / realtime_settled_hours; they should match the accuracy track's
+   maturing_after_hours / settled_after_hours (measure with the Cost Nowcast example's file 00).
    [REVIEW REQUIRED - R9] Spend-based commitment pools are matched to their usage by name: the fee
    SKU description and the usage rows' consumption_model.description (new spend-based CUD model)
    or dollar-based credit name (legacy model), with words such as "Commitment", "CUD", "dollar
@@ -50,8 +51,8 @@
    ===================================================================================== */
 
 BEGIN
-  DECLARE v_matured_hours  INT64 DEFAULT 12;  -- usage hours younger than this are still arriving
-  DECLARE v_settled_hours  INT64 DEFAULT 48;  -- credits treated as final after this
+  DECLARE v_matured_hours  INT64 DEFAULT ${matured_hours};  -- usage hours younger than this are still arriving (realtime_matured_hours)
+  DECLARE v_settled_hours  INT64 DEFAULT ${settled_hours};  -- credits treated as final after this (realtime_settled_hours)
   DECLARE v_price_days     INT64 DEFAULT 7;   -- price / ratio lookback
   DECLARE v_run_rate_hours INT64 DEFAULT 6;   -- matured hours for the run-rate median
   DECLARE v_frontier_slack INT64 DEFAULT 3;   -- hours before a service's newest billed hour that are still partial
@@ -112,13 +113,17 @@ BEGIN
     -- N1 commitments have no series in the fee SKU ("Commitment v1: Cpu in Americas for 1 Year")
     IF(b.service = 'Compute Engine',
        COALESCE(REGEXP_EXTRACT(b.sku_description, r'^(?:Commitment v1: )?([A-Z][0-9]+[A-Z]?)\b'),
-                IF(REGEXP_CONTAINS(b.sku_description, r'^Commitment v1: (Cpu|Ram) in '), 'N1', NULL)),
+                IF(REGEXP_CONTAINS(b.sku_description, r'^Commitment v1: (Cpu|Ram) in '), 'N1', NULL),
+                -- C2 SKUs have no series prefix ("Compute optimized Core running in ...", fee
+                -- "Commitment: Compute optimized Core running in ... for 1 Year")
+                IF(REGEXP_CONTAINS(b.sku_description, r'(?i)^(?:Commitment: )?Compute optimized (Core|Ram) running in '), 'C2', NULL)),
        NULL) AS cud_series,
     REGEXP_CONTAINS(b.sku_description, r'(?i)custom') AS is_custom,
-    STARTS_WITH(b.sku_description, 'Commitment v1:') AS is_commitment_fee,
+    -- Resource fee: "Commitment v1: ...", or the older "Commitment: <family> Core|Ram running in ..." naming (C2)
+    (STARTS_WITH(b.sku_description, 'Commitment v1:') OR REGEXP_CONTAINS(b.sku_description, r'(?i)^Commitment: .+ (Core|Ram) running in ')) AS is_commitment_fee,
     -- Spend-based commitment fee: carries FEE_UTILIZATION_OFFSET credits (new model) or is named like
     -- "Commitment: ..." / "Commitment - dollar based ..." (legacy model)
-    (NOT STARTS_WITH(b.sku_description, 'Commitment v1:')
+    (NOT (STARTS_WITH(b.sku_description, 'Commitment v1:') OR REGEXP_CONTAINS(b.sku_description, r'(?i)^Commitment: .+ (Core|Ram) running in '))
      AND (REGEXP_CONTAINS(b.sku_description, r'(?i)^commitment\s*(:|-\s*dollar)')
           OR b.sku_id IN (SELECT sku_id FROM billing_hourly WHERE fee_offset_credits != 0))) AS is_spend_commitment_fee,
     CASE WHEN REGEXP_CONTAINS(LOWER(b.sku_description), r'\b(core|cpu)\b') THEN 'Core'
