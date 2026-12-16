@@ -17,7 +17,8 @@ resource "google_bigquery_routine" "sp_assign_anomaly_id" {
 
   definition_body = templatefile("${path.module}/sql/anomaly_detection/bqrt_assign_anomaly_id.sql", {
     cost_anomaly_alert_log  = "${local.project_id}.${local.dataset_configs.anomaly_detection.dataset_id}.cost_anomaly_alert_log"
-    union_gcp_billing_daily = "${local.project_id}.${local.gcp_billing_dataset_id}.gcp_billing_export_daily_summary"
+    # CCM reporting view: daily summary plus total_net_cost, the single net cost definition
+    union_gcp_billing_daily = "${local.project_id}.${local.gcp_billing_dataset_id}.vw_gcp_billing_export_daily_summary"
   })
 
   description = "Table valued function that assigns an anomaly ID and detects the most likely service responsible"
@@ -102,7 +103,8 @@ resource "google_bigquery_routine" "sp_generate_ai_recommendation_prompt" {
   language     = "SQL"
 
   definition_body = templatefile("${path.module}/sql/anomaly_detection/bqrt_generate_ai_recommendation_prompt.sql", {
-    union_gcp_billing_daily     = "${local.project_id}.${local.gcp_billing_dataset_id}.gcp_billing_export_daily_summary"
+    # CCM reporting view: daily summary plus total_net_cost, the single net cost definition
+    union_gcp_billing_daily     = "${local.project_id}.${local.gcp_billing_dataset_id}.vw_gcp_billing_export_daily_summary"
     enable_recommendations      = var.enable_recommendations_in_alerts
     active_recommendations_view = "${local.project_id}.${local.gcp_billing_dataset_id}.vw_active_recommendations"
   })

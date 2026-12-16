@@ -82,7 +82,8 @@ BEGIN
     SUM(usage.amount_in_pricing_units) AS usage_amount,
     SUM(cost) AS gross_cost,
     SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE c.type = 'COMMITTED_USAGE_DISCOUNT')) AS cud_credits,
-    SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE IFNULL(c.type, '') != 'COMMITTED_USAGE_DISCOUNT')) AS other_credits,
+    -- Net cost = cost + all credits except promotions (same definition as CCM's total_net_cost)
+    SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE IFNULL(c.type, '') NOT IN ('COMMITTED_USAGE_DISCOUNT', 'PROMOTION'))) AS other_credits,
     -- Spend-based CUDs. New data model: covered usage is billed at the discounted price under a
     -- non-default consumption model, and FEE_UTILIZATION_OFFSET credits offset the commitment fee by
     -- the amount used. Legacy model: COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE credits on usage rows.

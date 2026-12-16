@@ -11,9 +11,10 @@ cc_emails              = "finops-production-alerts@yourdomain.com"  # Production
 smtp_user              = "noreply-finops@yourdomain.com"            # Dedicated production sender mailbox
 
 # Cross-Project Data Sources (Production Raw Billing Export)
-raw_billing_project_id = "your-production-billing-export-project-id"
-raw_billing_dataset_name = "your_production_raw_billing_dataset"
-raw_billing_table_name   = "gcp_billing_export_v1_YYYYYY_YYYYYY_YYYYYY"
+# Box-specific values: keep them out of any open-source copy of this toolkit (use placeholders there).
+raw_billing_project_id = "box-prod-pcloud-dwh-global"
+raw_billing_dataset_name = "gcp_billing"
+raw_billing_table_name   = "gcp_billing_export_v1_00CAC5_15E646_D9FCCE" # Box standard export (calibration workbook 2026-12-16): fewer bytes than the detailed export, same CUD fields
 
 # ============================================================================
 # [PLAN B]: PRODUCTION GIT REMOTE MIRROR CONFIGURATIONS (SSH)

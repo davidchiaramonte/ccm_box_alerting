@@ -4,7 +4,7 @@ daily_costs AS (
 SELECT
     DATE(usage_start_date) AS usage_date,
     COALESCE(service_description, 'No Service Description') AS service_description,
-    COALESCE(SUM(total_fcud_legacy), 0) + COALESCE(SUM(total_cost), 0) AS total_net_cost
+    COALESCE(SUM(total_net_cost), 0) AS total_net_cost
 FROM
     `${union_gcp_billing_daily}`
 WHERE

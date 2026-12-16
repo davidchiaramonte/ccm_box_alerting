@@ -40,7 +40,8 @@ rt AS (
 bill AS (
   SELECT TIMESTAMP_TRUNC(usage_start_time, HOUR) AS usage_hour, service.description AS service,
          SUM(cost) AS bill_gross,
-         SUM(cost) + SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c)) AS bill_net
+         -- Net cost = cost + all credits except promotions (same definition as CCM's total_net_cost)
+         SUM(cost) + SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c WHERE IFNULL(c.type, '') != 'PROMOTION')) AS bill_net
   FROM `${billing_export}`
   WHERE _PARTITIONTIME >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 10 DAY)
     AND usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 9 DAY)

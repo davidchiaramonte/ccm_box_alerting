@@ -14,7 +14,7 @@ WHERE
 GROUP BY
     1
 ORDER BY
-    COALESCE(SUM(total_fcud_legacy), 0) + COALESCE(SUM(total_cost), 0) DESC
+    COALESCE(SUM(total_net_cost), 0) DESC
 LIMIT
     5
 ),
@@ -23,7 +23,7 @@ daily_sku_costs AS (
 SELECT
     DATE(usage_start_date) AS usage_date,
     sku_description,
-    COALESCE(SUM(total_fcud_legacy), 0) + COALESCE(SUM(total_cost), 0) AS total_net_cost
+    COALESCE(SUM(total_net_cost), 0) AS total_net_cost
 FROM
     `${union_gcp_billing_daily}`
 WHERE
