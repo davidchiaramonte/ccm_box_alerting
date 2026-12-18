@@ -30,6 +30,16 @@ dataform_git_host_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0
 gemini_thinking_budget   = 128   # Caps Gemini 3.x thinking tokens so alert text is not truncated (-1 = dynamic)
 enable_recommendations_in_alerts = false # true = add active Recommender recommendations to the alert prompt (needs CCM enable_recommendations)
 
+# Utilization + right-sizing views (utilization/README.md): hourly Cloud Monitoring utilization, per-resource cost
+# from the detailed export, recommendations in BigQuery views for Tableau. Box-specific values below.
+# Needs (see the architecture guide): Monitoring Viewer for gsvc-ccm-rt-collector-pd on the metrics-scope project,
+# and BigQuery Data Viewer on the billing export dataset for gsvc-ccm-scheduler-pd (detailed export).
+enable_utilization              = true
+utilization_services            = ["bigtable"]
+utilization_metrics_projects    = ["your-metrics-scope-project"]  # TODO Box: metrics-scope project covering all Bigtable projects
+raw_billing_detailed_table_name = "gcp_billing_export_resource_v1_00CAC5_15E646_D9FCCE"  # Box detailed export (same dataset)
+# Environment: project label "env" if set, else box-prod- / box-stg- / box-dev- patterns (defaults)
+
 # Real-time cost (latency track, optional). See realtime_cost/README.md.
 # enable_realtime_cost      = true
 # realtime_metrics_projects = ["<metrics-scope-project>"]   # or a list of projects

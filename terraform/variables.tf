@@ -298,6 +298,98 @@ variable "realtime_owner_mapping_table" {
 }
 
 #############################################################
+# UTILIZATION + RIGHT-SIZING - OPTIONAL, OFF BY DEFAULT      #
+#############################################################
+# Hourly utilization from Cloud Monitoring (shared collector image and service account), per-resource cost from
+# the DETAILED billing export, and right-sizing recommendations as BigQuery views for dashboards. See
+# utilization/README.md. Needs Monitoring Viewer on the metrics projects and BigQuery Data Viewer on the
+# billing export dataset (same grants as real-time cost).
+
+variable "enable_utilization" {
+  description = "Collect hourly utilization (Cloud Monitoring) and build the right-sizing views in utilization_dataset_id"
+  type        = bool
+  default     = false
+}
+
+variable "utilization_services" {
+  description = "Services to collect and size. Supported: bigtable (more in later releases)."
+  type        = list(string)
+  default     = ["bigtable"]
+  validation {
+    condition     = length(var.utilization_services) > 0 && alltrue([for s in var.utilization_services : contains(["bigtable"], s)])
+    error_message = "utilization_services: supported values are bigtable."
+  }
+}
+
+variable "utilization_dataset_id" {
+  description = "BigQuery dataset for the utilization tables and views"
+  type        = string
+  default     = "utilization"
+}
+
+variable "utilization_metrics_projects" {
+  description = "Projects the utilization collector reads (a metrics-scope project covers every project in its scope). Empty = realtime_metrics_projects, or else the alerting project."
+  type        = list(string)
+  default     = []
+}
+
+variable "utilization_collector_schedule" {
+  description = "Cron (UTC) for the utilization collector. Hourly, a few minutes after the hour so the previous hour is complete."
+  type        = string
+  default     = "20 * * * *"
+}
+
+variable "utilization_refresh_schedule" {
+  description = "BigQuery scheduled-query schedule (UTC) for the daily rollup and per-resource cost"
+  type        = string
+  default     = "every day 07:00"
+}
+
+variable "utilization_backfill_days" {
+  description = "History the first collector run reads from Cloud Monitoring (full-resolution data is kept 6 weeks)"
+  type        = number
+  default     = 42
+  validation {
+    condition     = var.utilization_backfill_days >= 1 && var.utilization_backfill_days <= 42
+    error_message = "utilization_backfill_days must be between 1 and 42."
+  }
+}
+
+variable "utilization_hourly_ttl_days" {
+  description = "Partition expiration for util_metrics_hourly; the daily rollup is kept indefinitely"
+  type        = number
+  default     = 400
+}
+
+variable "utilization_window_days" {
+  description = "Initial value of the recommendation window (util_settings window_days; edit the table afterwards)"
+  type        = number
+  default     = 30
+}
+
+variable "raw_billing_detailed_table_name" {
+  description = "Detailed (resource-level) billing export table, in raw_billing_dataset_name. Empty = derived from raw_billing_table_name (gcp_billing_export_v1_X -> gcp_billing_export_resource_v1_X)."
+  type        = string
+  default     = ""
+}
+
+variable "utilization_environment_label_key" {
+  description = "Project label (from the billing export) that holds the environment, e.g. env=prod"
+  type        = string
+  default     = "env"
+}
+
+variable "utilization_environment_patterns" {
+  description = "Fallback when a project has no environment label: environment => regex on the project ID (first match wins, in key order)"
+  type        = map(string)
+  default = {
+    dev  = "(^|-)(dev|test|sandbox)(-|$)"
+    prod = "(^|-)(prod|prd)(-|$)"
+    stg  = "(^|-)(stg|staging)(-|$)"
+  }
+}
+
+#############################################################
 # CUD UNDER-UTILIZATION ALERTS - OPTIONAL, OFF BY DEFAULT    #
 #############################################################
 # Alerts when usage falls below committed use discounts (resource and spend-based / flex CUDs), so FinOps can

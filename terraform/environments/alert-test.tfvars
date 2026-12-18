@@ -31,6 +31,12 @@ dataform_workspace_name      = "ccm-toolkit-alert"
 gemini_thinking_budget           = 128   # Caps Gemini 3.x thinking tokens so alert text is not truncated (-1 = dynamic)
 enable_recommendations_in_alerts = false # true = add active Recommender recommendations to the alert prompt (needs CCM enable_recommendations)
 
+# Utilization + right-sizing (optional, utilization/README.md)
+# enable_utilization              = true
+# utilization_services            = ["bigtable"]
+# utilization_metrics_projects    = ["<metrics-scope-project>"]
+# raw_billing_detailed_table_name = ""   # empty = derived from raw_billing_table_name
+
 # Real-time cost + alerts (optional, see realtime_cost/README.md)
 # enable_realtime_cost      = true
 # realtime_metrics_projects = ["<metrics-scope-project>"]

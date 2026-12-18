@@ -98,3 +98,9 @@ The view is always created (it costs nothing until queried) and works for dashbo
 Set `enable_realtime_cost = true` to deploy a Cloud Run job (every 5 minutes) that turns Cloud Monitoring usage metrics into cost estimates priced from your own billing export. It covers GCE, GKE (including a namespace split), Bigtable, Pub/Sub, VM egress and Cloud NAT, and carries all other spend at its recent run rate.
 
 Outputs land in the `realtime_cost` dataset: `rt_cost_5min_project_sku`, `rt_cost_5min_namespace` and `vw_rt_cost_hourly`. The `uncovered_on_demand_cost` column is a near-real-time signal for spend-based CUD purchases. See [realtime_cost/README.md](realtime_cost/README.md) for setup, permissions and caveats.
+
+## Optional: Utilization and right-sizing
+
+Set `enable_utilization = true` to collect hourly utilization from Cloud Monitoring (a second Cloud Run job sharing the real-time collector's image and service account) and build right-sizing recommendations with estimated monthly savings, priced from the detailed billing export. Phase 1 covers Bigtable (`utilization_services`): node counts, CPU, hottest-node CPU, storage and the autoscaler's own recommendations, with rules `LOWER_MIN_NODES`, `RAISE_MAX_NODES`, `RESIZE_NODES` and `HOT_NODE`.
+
+Outputs land in the `utilization` dataset: `vw_util_recommendations` (all services, one shape for dashboards), `vw_util_bigtable_daily` (Bigtable dashboard view) and `vw_util_bigtable_hourly`. Thresholds are rows in `util_settings`. See [utilization/README.md](utilization/README.md) for setup, permissions and caveats.

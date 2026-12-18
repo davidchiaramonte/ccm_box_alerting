@@ -27,7 +27,7 @@ locals {
 }
 
 resource "google_project_service" "realtime_services" {
-  for_each           = var.enable_realtime_cost ? toset(["monitoring.googleapis.com", "cloudscheduler.googleapis.com"]) : toset([])
+  for_each           = var.enable_realtime_cost || var.enable_utilization ? toset(["monitoring.googleapis.com", "cloudscheduler.googleapis.com"]) : toset([])
   project            = local.project_id
   service            = each.value
   disable_on_destroy = false
@@ -280,8 +280,9 @@ resource "google_bigquery_table" "vw_rt_validation_hourly" {
 
 # --- Collector: service account, image, Cloud Run job, scheduler ----------------------------
 
+# Shared by the real-time collector and the utilization collector (utilization.tf)
 resource "google_service_account" "rt_collector" {
-  count        = local.rt_enabled
+  count        = local.collector_enabled
   project      = local.project_id
   account_id   = "gsvc-ccm-rt-collector-${var.environment}"
   display_name = "CCM Real-time Cost Collector (${var.environment})"
@@ -290,14 +291,15 @@ resource "google_service_account" "rt_collector" {
 # Monitoring Viewer on every project (or metrics-scope project) the collector reads.
 # [REVIEW] Granting on other projects needs IAM admin there; grant manually if this fails.
 resource "google_project_iam_member" "rt_collector_monitoring" {
-  for_each = var.enable_realtime_cost ? toset(local.rt_metrics_projects) : toset([])
+  for_each = toset(distinct(concat(var.enable_realtime_cost ? local.rt_metrics_projects : [],
+                                    var.enable_utilization ? local.util_metrics_projects : [])))
   project  = each.value
   role     = "roles/monitoring.viewer"
   member   = google_service_account.rt_collector[0].member
 }
 
 resource "google_project_iam_member" "rt_collector_job_user" {
-  count   = local.rt_enabled
+  count   = local.collector_enabled
   project = local.project_id
   role    = "roles/bigquery.jobUser"
   member  = google_service_account.rt_collector[0].member
@@ -311,9 +313,10 @@ resource "google_bigquery_dataset_iam_member" "rt_collector_editor" {
   member     = google_service_account.rt_collector[0].member
 }
 
-# The hourly reference refresh (runs as the scheduler SA) reads the raw billing export.
+# The hourly reference refresh and the utilization daily refresh (run as the scheduler SA) read the raw
+# billing exports (standard and detailed, same dataset).
 resource "google_bigquery_dataset_iam_member" "rt_scheduler_billing_reader" {
-  count      = local.rt_enabled
+  count      = local.rt_enabled == 1 || local.util_enabled == 1 ? 1 : 0
   project    = var.raw_billing_project_id
   dataset_id = var.raw_billing_dataset_name
   role       = "roles/bigquery.dataViewer"
@@ -321,7 +324,7 @@ resource "google_bigquery_dataset_iam_member" "rt_scheduler_billing_reader" {
 }
 
 resource "null_resource" "rt_collector_image" {
-  count = local.rt_enabled
+  count = local.collector_enabled
   triggers = {
     main_md5       = filemd5("${path.module}/../realtime_cost/collector/main.py")
     dockerfile_md5 = filemd5("${path.module}/../realtime_cost/collector/Dockerfile")

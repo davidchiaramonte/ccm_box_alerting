@@ -12,14 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Real-time cost collector (latency track).
+"""Real-time cost collector (latency track) and utilization collector.
 
-Reads usage metrics from Cloud Monitoring in complete 5-minute windows and appends them to a
-BigQuery table (default `rt_metric_samples`). All pricing / cost logic lives in SQL views.
-Optionally (ALERTS_ENABLED) it then calls the alert procedure and posts new alerts to Slack.
+MODE=realtime (default): reads usage metrics from Cloud Monitoring in complete 5-minute windows
+and appends them to a BigQuery table (default `rt_metric_samples`). All pricing / cost logic lives
+in SQL views. Optionally (ALERTS_ENABLED) it then calls the alert procedure and posts new alerts to Slack.
 
-Designed to run as a Cloud Run job every 5 minutes. Standard library only (no client
-libraries): Monitoring REST API in, BigQuery load job out.
+MODE=utilization: reads per-resource utilization metrics (Bigtable clusters, ...) as hourly mean and
+max values and writes them to `util_metrics_hourly` (enable_utilization). The first run backfills
+UTIL_BACKFILL_DAYS; later runs continue from the newest stored hour and re-read the last few hours.
+Right-sizing rules, cost and savings live in SQL views.
+
+Designed to run as Cloud Run jobs (real-time every 5 minutes, utilization hourly). Standard library
+only (no client libraries): Monitoring REST API in, BigQuery load job out.
 
 Each run re-reads the last LOOKBACK_MINUTES of complete windows, so late-arriving points are
 picked up; the views keep the newest copy of each (driver, window, dimensions) row.
@@ -59,6 +64,19 @@ Environment variables
   FINOPS_ONLY_RULES   Comma-separated rule prefixes sent to the FinOps channel only, never to owners
                       (default UNUSED_COMMITMENT: commitments belong to FinOps, not to a project owner)
   ACCESS_TOKEN        Optional OAuth token (local testing); otherwise the metadata server is used
+
+Utilization mode (MODE=utilization) uses BQ_PROJECT_ID, BQ_DATASET_ID, BQ_LOCATION, METRICS_PROJECTS,
+DRY_RUN, ACCESS_TOKEN and:
+  UTIL_TABLE          Hourly table (default util_metrics_hourly)
+  UTIL_STATE_TABLE    Per-service "collected through" marks, so services with no resources aren't re-read
+                      every run (default util_collector_state)
+  UTIL_SERVICES       Comma-separated services to collect (default bigtable)
+  UTIL_BACKFILL_DAYS  History to read when a service has no rows yet (default 42; Cloud Monitoring keeps
+                      full-resolution data for 6 weeks)
+  UTIL_REFETCH_HOURS  Hours re-read on every run to pick up late points (default 3)
+  UTIL_SETTLE_MINUTES Ignore the current hour until this many minutes after it ends (default 10)
+  UTIL_CHUNK_HOURS    Hours per load (bounds memory during backfill; default 72)
+  UTIL_TIME_BUDGET_SECONDS  Stop starting new chunks after this long; the next run continues (default 1500)
 """
 
 import datetime as dt
@@ -194,6 +212,53 @@ SCHEMA = (
        {"name": "collected_at", "type": "TIMESTAMP", "mode": "REQUIRED"},
        {"name": "run_id", "type": "STRING"}]
 )
+
+# --------------------------------------------------------------------------------------------
+# Utilization metric set (MODE=utilization). One row per hour x resource x metric with the hourly
+# mean (ALIGN_MEAN) and maximum (ALIGN_MAX). Series are read per resource (no cross-series
+# reducer). ids: where each identity column comes from (resource.* / metric.* labels).
+# --------------------------------------------------------------------------------------------
+BT = "bigtable.googleapis.com/"
+BT_CLUSTER = {"resource_type": "bigtable_cluster", "project_id": "resource.project_id", "location": "resource.zone",
+              "parent_id": "resource.instance", "resource_id": "resource.cluster"}
+UTIL_METRICS = {
+    "bigtable": [
+        {"metric": "node_count", "type": BT + "cluster/node_count", "aggs": ("mean", "max")},
+        {"metric": "cpu_load", "type": BT + "cluster/cpu_load", "aggs": ("mean", "max")},
+        {"metric": "cpu_load_hottest_node", "type": BT + "cluster/cpu_load_hottest_node_high_granularity",
+         "aggs": ("mean", "max")},
+        {"metric": "storage_utilization", "type": BT + "cluster/storage_utilization", "aggs": ("mean", "max")},
+        {"metric": "bytes_used", "type": BT + "disk/bytes_used", "aggs": ("mean", "max")},
+        {"metric": "storage_capacity", "type": BT + "disk/storage_capacity", "aggs": ("mean",)},
+        {"metric": "per_node_storage_capacity", "type": BT + "disk/per_node_storage_capacity", "aggs": ("mean",)},
+        {"metric": "autoscaling_min_nodes", "type": BT + "cluster/autoscaling/min_node_count", "aggs": ("mean",)},
+        {"metric": "autoscaling_max_nodes", "type": BT + "cluster/autoscaling/max_node_count", "aggs": ("mean",)},
+        {"metric": "recommended_nodes_cpu", "type": BT + "cluster/autoscaling/recommended_node_count_for_cpu",
+         "aggs": ("mean", "max")},
+        {"metric": "recommended_nodes_storage", "type": BT + "cluster/autoscaling/recommended_node_count_for_storage",
+         "aggs": ("mean", "max")},
+        {"metric": "table_bytes_used", "type": BT + "table/bytes_used", "aggs": ("mean",),
+         "ids": dict(BT_CLUSTER, resource_type="bigtable_table", sub_id="resource.table")},
+    ],
+}
+UTIL_DEFAULT_IDS = {"bigtable": BT_CLUSTER}
+UTIL_ALIGNERS = {"mean": "ALIGN_MEAN", "max": "ALIGN_MAX"}
+UTIL_SCHEMA = [
+    {"name": "hour", "type": "TIMESTAMP", "mode": "REQUIRED"},
+    {"name": "service", "type": "STRING", "mode": "REQUIRED"},
+    {"name": "metric", "type": "STRING", "mode": "REQUIRED"},
+    {"name": "project_id", "type": "STRING"},
+    {"name": "location", "type": "STRING"},
+    {"name": "resource_type", "type": "STRING"},
+    {"name": "parent_id", "type": "STRING"},
+    {"name": "resource_id", "type": "STRING"},
+    {"name": "sub_id", "type": "STRING"},
+    {"name": "attrs", "type": "STRING"},
+    {"name": "value_mean", "type": "FLOAT64"},
+    {"name": "value_max", "type": "FLOAT64"},
+    {"name": "collected_at", "type": "TIMESTAMP", "mode": "REQUIRED"},
+    {"name": "run_id", "type": "STRING"},
+]
 
 
 def env(name, default=None):
@@ -574,7 +639,185 @@ def run_alerts(project, dataset, location, tok):
           "rules": sorted({p[1] for p in pending}), "statuses": sorted(set(final.values()))}
 
 
+def parse_ts(s):
+  return dt.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc)
+
+
+def collect_util_metric(svc, spec, metrics_project, start, end, tok, out, run_id, collected_at):
+  """Adds hourly mean / max points of one metric to `out` (keyed by hour x resource x metric)."""
+  ids = spec.get("ids") or UTIL_DEFAULT_IDS[svc]
+  for agg in spec["aggs"]:
+    params = [("filter", f'metric.type = "{spec["type"]}"'),
+              ("interval.startTime", rfc3339(start)), ("interval.endTime", rfc3339(end)),
+              ("aggregation.alignmentPeriod", "3600s"),
+              ("aggregation.perSeriesAligner", UTIL_ALIGNERS[agg]),
+              ("pageSize", "100000")]
+    page = None
+    while True:
+      q = params + ([("pageToken", page)] if page else [])
+      url = f"https://monitoring.googleapis.com/v3/projects/{metrics_project}/timeSeries?" + urllib.parse.urlencode(q)
+      resp = http("GET", url, tok)
+      for s in resp.get("timeSeries", []):
+        ident = {k: (field(s, v) if k != "resource_type" else v) for k, v in ids.items()}
+        attrs = json.dumps((s.get("metric", {}).get("labels") or {}), sort_keys=True)
+        for p in s.get("points", []):
+          hour = parse_ts(p["interval"]["endTime"]) - dt.timedelta(hours=1)
+          if hour < start or hour >= end:
+            continue
+          v = p["value"]
+          val = float(v.get("doubleValue", v.get("int64Value", 0)))
+          key = (rfc3339(hour), spec["metric"], ident.get("project_id"), ident.get("location"),
+                 ident.get("parent_id"), ident.get("resource_id"), ident.get("sub_id"))
+          row = out.get(key)
+          if row is None:
+            row = out[key] = {"hour": key[0], "service": svc, "metric": spec["metric"],
+                              "project_id": key[2], "location": key[3], "resource_type": ident.get("resource_type"),
+                              "parent_id": key[4], "resource_id": key[5], "sub_id": key[6], "attrs": attrs,
+                              "value_mean": None, "value_max": None, "collected_at": collected_at, "run_id": run_id}
+          row["value_" + agg] = val
+      page = resp.get("nextPageToken")
+      if not page:
+        break
+
+
+def load_util_rows(rows, project, dataset, table, location, tok):
+  """Resumable-upload load job (no size limit) into a staging table, replacing its contents."""
+  meta = {"configuration": {"load": {
+      "destinationTable": {"projectId": project, "datasetId": dataset, "tableId": table},
+      "sourceFormat": "NEWLINE_DELIMITED_JSON",
+      "writeDisposition": "WRITE_TRUNCATE", "createDisposition": "CREATE_IF_NEEDED",
+      "schema": {"fields": UTIL_SCHEMA},
+  }}, "jobReference": {"projectId": project, "location": location}}
+  data = "\n".join(json.dumps(r) for r in rows).encode()
+  init = urllib.request.Request(
+      f"https://bigquery.googleapis.com/upload/bigquery/v2/projects/{project}/jobs?uploadType=resumable",
+      data=json.dumps(meta).encode(), method="POST",
+      headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json; charset=UTF-8",
+               "X-Upload-Content-Type": "application/octet-stream", "X-Upload-Content-Length": str(len(data))})
+  with urllib.request.urlopen(init, timeout=120) as r:
+    session = r.headers["Location"]
+  put = urllib.request.Request(session, data=data, method="PUT",
+                               headers={"Content-Type": "application/octet-stream"})
+  with urllib.request.urlopen(put, timeout=600) as r:
+    job = json.loads(r.read().decode())
+  ref = job["jobReference"]
+  for _ in range(150):
+    st = http("GET", f"https://bigquery.googleapis.com/bigquery/v2/projects/{project}/jobs/{ref['jobId']}"
+                     f"?location={ref.get('location', location)}", tok)
+    if st["status"]["state"] == "DONE":
+      if st["status"].get("errorResult"):
+        raise RuntimeError(f"Load job failed: {st['status']}")
+      return int(st.get("statistics", {}).get("load", {}).get("outputRows", 0))
+    time.sleep(2)
+  raise RuntimeError("Load job did not finish in time")
+
+
+def floor_hour(t):
+  return t.replace(minute=0, second=0, microsecond=0)
+
+
+def main_utilization():
+  project = env("BQ_PROJECT_ID")
+  dataset = env("BQ_DATASET_ID")
+  location = env("BQ_LOCATION", "US")
+  table = env("UTIL_TABLE", "util_metrics_hourly")
+  state_table = env("UTIL_STATE_TABLE", "util_collector_state")
+  metrics_projects = [p.strip() for p in env("METRICS_PROJECTS", project).split(",") if p.strip()]
+  services = [s.strip() for s in env("UTIL_SERVICES", "bigtable").split(",") if s.strip() in UTIL_METRICS]
+  backfill_days = int(env("UTIL_BACKFILL_DAYS", "42"))
+  refetch = int(env("UTIL_REFETCH_HOURS", "3"))
+  settle = int(env("UTIL_SETTLE_MINUTES", "10"))
+  chunk = int(env("UTIL_CHUNK_HOURS", "72"))
+  budget = int(env("UTIL_TIME_BUDGET_SECONDS", "1500"))
+  dry = env("DRY_RUN", "false").lower() == "true"
+
+  t0 = time.time()
+  now = dt.datetime.now(dt.timezone.utc)
+  end = floor_hour(now - dt.timedelta(minutes=settle))
+  run_id = uuid.uuid4().hex[:12]
+  collected_at = rfc3339(now)
+  tok = token()
+  target = f"`{project}.{dataset}.{table}`"
+  state = f"`{project}.{dataset}.{state_table}`"
+
+  # Where to continue per service: the later of the newest stored hour and the last completed run (a
+  # service with no resources stores no rows), re-reading the last few hours; otherwise backfill
+  newest = {}
+  try:
+    for svc, h in bq_query(
+        f"SELECT service, FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', GREATEST(IFNULL(d.newest_end, TIMESTAMP '1970-01-01'), "
+        f"IFNULL(s.collected_through, TIMESTAMP '1970-01-01'))) "
+        f"FROM (SELECT service, TIMESTAMP_ADD(MAX(hour), INTERVAL 1 HOUR) AS newest_end FROM {target} "
+        f"      WHERE hour >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {backfill_days + 2} DAY) GROUP BY service) AS d "
+        f"FULL OUTER JOIN (SELECT service, collected_through FROM {state} "
+        f"      WHERE collected_through >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {backfill_days + 2} DAY)) AS s "
+        f"USING (service)", project, location, tok):
+      newest[svc] = parse_ts(h)
+  except RuntimeError as e:
+    if not dry:
+      raise
+    print(json.dumps({"severity": "WARNING", "message": f"newest-hour lookup failed (dry run): {e}"}))
+
+  summary, errors, stopped = {}, [], None
+  for svc in services:
+    start = (newest[svc] - dt.timedelta(hours=refetch)) if svc in newest else end - dt.timedelta(days=backfill_days)
+    start = floor_hour(start)
+    svc_errors = len(errors)
+    t = start
+    while t < end:
+      if time.time() - t0 > budget:
+        stopped = f"time budget reached at {rfc3339(t)}; the next run continues"
+        break
+      t2 = min(t + dt.timedelta(hours=chunk), end)
+      out = {}
+      for mp in metrics_projects:
+        for spec in UTIL_METRICS[svc]:
+          try:
+            collect_util_metric(svc, spec, mp, t, t2, tok, out, run_id, collected_at)
+          except RuntimeError as e:  # one failing metric must not stop the others
+            errors.append(f"{mp}/{svc}/{spec['metric']}: {str(e)[:300]}")
+      rows = list(out.values())
+      s = summary.setdefault(svc, {"from": rfc3339(start), "to": rfc3339(end), "rows": 0, "chunks": 0})
+      s["rows"] += len(rows)
+      s["chunks"] += 1
+      if dry:
+        for r in rows[:20]:
+          print(json.dumps(r))
+      elif rows:
+        staging = f"{table}_staging_{run_id}"
+        load_util_rows(rows, project, dataset, staging, location, tok)
+        cols = ", ".join(f["name"] for f in UTIL_SCHEMA)
+        stg = f"`{project}.{dataset}.{staging}`"
+        bq_query(f"ALTER TABLE {stg} SET OPTIONS (expiration_timestamp = TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY));\n"
+                 f"BEGIN TRANSACTION;\n"
+                 f"DELETE FROM {target} WHERE hour >= TIMESTAMP('{rfc3339(t)}') AND hour < TIMESTAMP('{rfc3339(t2)}') "
+                 f"AND service = '{svc}';\n"
+                 f"INSERT INTO {target} ({cols}) SELECT {cols} FROM {stg};\n"
+                 f"COMMIT TRANSACTION;\n"
+                 f"DROP TABLE {stg};", project, location, tok, timeout_s=300)
+      t = t2
+    if stopped:
+      break
+    # Completed the service without errors: remember it, so the next run starts near `end` even with no rows
+    if not dry and len(errors) == svc_errors and start < end:
+      try:
+        bq_query(f"MERGE {state} AS s USING (SELECT '{svc}' AS service) AS n ON s.service = n.service "
+                 f"WHEN MATCHED THEN UPDATE SET collected_through = TIMESTAMP('{rfc3339(end)}'), "
+                 f"updated_at = CURRENT_TIMESTAMP(), run_id = '{run_id}' "
+                 f"WHEN NOT MATCHED THEN INSERT (service, collected_through, updated_at, run_id) "
+                 f"VALUES ('{svc}', TIMESTAMP('{rfc3339(end)}'), CURRENT_TIMESTAMP(), '{run_id}')",
+                 project, location, tok)
+      except RuntimeError as e:
+        errors.append(f"state/{svc}: {str(e)[:300]}")
+  print(json.dumps({"severity": "ERROR" if errors else "INFO", "message": "utilization collector run",
+                    "run_id": run_id, "end": rfc3339(end), "by_service": summary, "stopped": stopped,
+                    "seconds": round(time.time() - t0), "errors": errors[:20]}))
+  return 0 if summary or not errors else 1
+
+
 def main():
+  if os.environ.get("MODE", "realtime").lower() == "utilization":
+    return main_utilization()
   project = env("BQ_PROJECT_ID")
   dataset = env("BQ_DATASET_ID")
   table = env("BQ_TABLE_ID", "rt_metric_samples")
