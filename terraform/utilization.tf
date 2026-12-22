@@ -7,7 +7,8 @@
 #     account as the real-time collector, MODE=utilization), run hourly by   #
 #     Cloud Scheduler; the first run backfills utilization_backfill_days     #
 #   - Daily scheduled query: daily rollup + per-resource cost                #
-# Services: utilization_services (phase 1: bigtable). See utilization/README.md.
+# Services: utilization_services - bigtable, spanner, pubsub, storage, logging (Cloud Monitoring +   #
+# billing) and networking (billing only). See utilization/README.md.         #
 ##############################################################################
 
 locals {
@@ -16,11 +17,31 @@ locals {
   util_metrics_projects = length(var.utilization_metrics_projects) > 0 ? var.utilization_metrics_projects : local.rt_metrics_projects
   util_detailed_table   = var.raw_billing_detailed_table_name != "" ? var.raw_billing_detailed_table_name : replace(var.raw_billing_table_name, "gcp_billing_export_v1_", "gcp_billing_export_resource_v1_")
   util_detailed_export  = "${var.raw_billing_project_id}.${var.raw_billing_dataset_name}.${local.util_detailed_table}"
-  # Billing export service.description values per utilization service
+  # Billing export service.description values per utilization service (networking: see below)
   util_billing_services = {
     bigtable = ["Cloud Bigtable"]
+    spanner  = ["Cloud Spanner", "Spanner"]
+    pubsub   = ["Cloud Pub/Sub"]
+    storage  = ["Cloud Storage"]
+    logging  = ["Cloud Logging"]
   }
   util_billing_descriptions = distinct(flatten([for s in var.utilization_services : lookup(local.util_billing_services, s, [])]))
+  # networking = the Networking service plus the network SKUs of Compute Engine and Cloud Storage (data
+  # transfer, egress, load balancing, NAT, IP addresses, ...). Checked first, so those SKUs are not
+  # counted under storage.
+  util_network_enabled   = contains(var.utilization_services, "networking")
+  util_network_sku_regex = "network|data transfer|egress|download|load balanc|cloud nat|interconnect|vpn|cdn|external ip|static ip|ip charge|ip address"
+  util_network_condition = "(service.description = 'Networking' OR (service.description IN ('Compute Engine', 'Cloud Storage') AND REGEXP_CONTAINS(LOWER(sku.description), r'${local.util_network_sku_regex}')))"
+  util_billing_service_expr = join(" ", concat(
+    ["CASE"],
+    local.util_network_enabled ? ["WHEN ${local.util_network_condition} THEN 'networking'"] : [],
+    flatten([for s in var.utilization_services : [for d in lookup(local.util_billing_services, s, []) : "WHEN service.description = '${d}' THEN '${s}'"]]),
+    ["END"]
+  ))
+  util_billing_filter = join(" OR ", concat(
+    length(local.util_billing_descriptions) > 0 ? ["service.description IN (${join(", ", formatlist("'%s'", local.util_billing_descriptions))})"] : [],
+    local.util_network_enabled ? [local.util_network_condition] : []
+  ))
   util_sql_vars = {
     dataset              = local.util_dataset_fqn
     detailed_export      = local.util_detailed_export
@@ -28,13 +49,14 @@ locals {
     owner_mapping        = local.rt_owner_mapping
     env_label_key        = var.utilization_environment_label_key
     env_pattern_cases    = join(" ", [for k, v in var.utilization_environment_patterns : "WHEN REGEXP_CONTAINS(p.project_id, r'${v}') THEN '${k}'"])
-    billing_service_case = join(" ", flatten([for s in var.utilization_services : [for d in lookup(local.util_billing_services, s, []) : "WHEN '${d}' THEN '${s}'"]]))
-    billing_service_list = join(", ", formatlist("'%s'", local.util_billing_descriptions))
+    billing_service_expr = local.util_billing_service_expr
+    billing_filter       = local.util_billing_filter
     hourly_ttl_days      = var.utilization_hourly_ttl_days
     cost_backfill_days   = var.utilization_window_days + 5
     cost_rebuild_days    = 5
     window_days          = var.utilization_window_days
     services             = var.utilization_services
+    services_list        = join(", ", formatlist("'%s'", var.utilization_services))
   }
   util_labels = { environment = var.environment, component = "utilization" }
   # The collector image and service account are shared by real-time cost and utilization
@@ -69,7 +91,7 @@ resource "google_bigquery_table" "util_metrics_hourly" {
   clustering = ["service", "metric", "project_id"]
   schema = jsonencode([
     { name = "hour", type = "TIMESTAMP", mode = "REQUIRED", description = "Start of the UTC hour" },
-    { name = "service", type = "STRING", mode = "REQUIRED", description = "bigtable, ..." },
+    { name = "service", type = "STRING", mode = "REQUIRED", description = "bigtable, spanner, pubsub, storage, logging" },
     { name = "metric", type = "STRING", mode = "REQUIRED", description = "Short metric name, e.g. cpu_load, node_count" },
     { name = "project_id", type = "STRING" },
     { name = "location", type = "STRING", description = "Zone or region" },
@@ -82,6 +104,7 @@ resource "google_bigquery_table" "util_metrics_hourly" {
     { name = "value_max", type = "FLOAT64", description = "Hourly maximum (selected metrics)" },
     { name = "collected_at", type = "TIMESTAMP", mode = "REQUIRED" },
     { name = "run_id", type = "STRING" },
+    { name = "value_sum", type = "FLOAT64", description = "Hourly total of count / byte metrics (requests, messages, log bytes)" },
   ])
 }
 
@@ -114,6 +137,7 @@ resource "google_bigquery_table" "util_metrics_daily" {
     { name = "value_max", type = "FLOAT64", description = "Highest hourly maximum" },
     { name = "hours", type = "INT64", description = "Hours with data (24 = complete day)" },
     { name = "refreshed_at", type = "TIMESTAMP" },
+    { name = "value_sum", type = "FLOAT64", description = "Daily total of count / byte metrics" },
   ])
 }
 
@@ -132,7 +156,7 @@ resource "google_bigquery_table" "util_resource_cost_daily" {
   clustering = ["service", "project_id"]
   schema = jsonencode([
     { name = "usage_date", type = "DATE", mode = "REQUIRED" },
-    { name = "service", type = "STRING", description = "Utilization service key, e.g. bigtable" },
+    { name = "service", type = "STRING", description = "Utilization service key, e.g. bigtable, networking" },
     { name = "service_description", type = "STRING" },
     { name = "project_id", type = "STRING" },
     { name = "project_name", type = "STRING" },
@@ -159,7 +183,7 @@ resource "google_bigquery_table" "util_collector_state" {
   project             = local.project_id
   dataset_id          = google_bigquery_dataset.utilization[0].dataset_id
   table_id            = "util_collector_state"
-  description         = "Utilization collector: per-service end of the last completed collection (so services with no resources aren't re-read)"
+  description         = "Utilization collector: per-service end of the last completed collection (so services with no resources aren't re-read); cost:<service> rows = services whose per-resource cost is backfilled"
   deletion_protection = var.deletion_protection
   labels              = local.util_labels
   schema = jsonencode([
@@ -214,7 +238,7 @@ resource "google_bigquery_job" "util_refresh_bootstrap" {
     write_disposition  = ""
   }
   depends_on = [google_bigquery_table.util_metrics_daily, google_bigquery_table.util_resource_cost_daily,
-                google_bigquery_table.util_metrics_hourly]
+                google_bigquery_table.util_metrics_hourly, google_bigquery_table.util_collector_state]
 }
 
 resource "google_bigquery_data_transfer_config" "util_daily_refresh" {
@@ -299,6 +323,55 @@ resource "google_bigquery_table" "vw_util_bigtable_recommendations" {
                 google_bigquery_table.util_settings]
 }
 
+# Phase 2 services: one daily (dashboard) view and one recommendations view each
+locals {
+  util_phase2_views = {
+    spanner_daily              = { service = "spanner", description = "Spanner instance utilization (processing units, CPU, storage) and cost per day (dashboard view)" }
+    spanner_recommendations    = { service = "spanner", description = "Spanner right-sizing recommendations (processing units, autoscaler limits)" }
+    pubsub_daily               = { service = "pubsub", description = "Pub/Sub subscription and topic activity, backlog and cost per day (dashboard view)" }
+    pubsub_recommendations     = { service = "pubsub", description = "Pub/Sub recommendations (unused subscriptions / topics, backlog, retained messages)" }
+    storage_daily              = { service = "storage", description = "Cloud Storage bucket bytes per class, reads and cost per day (dashboard view)" }
+    storage_recommendations    = { service = "storage", description = "Cloud Storage recommendations (colder storage class)" }
+    logging_daily              = { service = "logging", description = "Cloud Logging volume per log, GKE namespace and log bucket, and bucket cost per day (dashboard view)" }
+    logging_recommendations    = { service = "logging", description = "Cloud Logging recommendations (exclusion candidates, long retention)" }
+    networking_daily           = { service = "networking", description = "Network cost per day by traffic class (billing export; dashboard view)" }
+    networking_recommendations = { service = "networking", description = "Networking review items (inter-zone traffic)" }
+  }
+}
+
+resource "google_bigquery_table" "vw_util_daily" {
+  for_each            = { for k, v in local.util_phase2_views : k => v if endswith(k, "_daily") && var.enable_utilization && contains(var.utilization_services, v.service) }
+  project             = local.project_id
+  dataset_id          = google_bigquery_dataset.utilization[0].dataset_id
+  table_id            = "vw_util_${each.key}"
+  description         = each.value.description
+  deletion_protection = false
+  labels              = local.util_labels
+  view {
+    query          = templatefile("${path.module}/sql/utilization/bqvw_util_${each.key}.sql", local.util_sql_vars)
+    use_legacy_sql = false
+  }
+  depends_on = [google_bigquery_table.util_metrics_daily, google_bigquery_table.util_resource_cost_daily,
+                google_bigquery_table.vw_util_projects]
+}
+
+# Recommendation views read the hourly table, the settings and (networking) the networking daily view
+resource "google_bigquery_table" "vw_util_service_recommendations" {
+  for_each            = { for k, v in local.util_phase2_views : k => v if endswith(k, "_recommendations") && var.enable_utilization && contains(var.utilization_services, v.service) }
+  project             = local.project_id
+  dataset_id          = google_bigquery_dataset.utilization[0].dataset_id
+  table_id            = "vw_util_${each.key}"
+  description         = each.value.description
+  deletion_protection = false
+  labels              = local.util_labels
+  view {
+    query          = templatefile("${path.module}/sql/utilization/bqvw_util_${each.key}.sql", local.util_sql_vars)
+    use_legacy_sql = false
+  }
+  depends_on = [google_bigquery_table.util_metrics_hourly, google_bigquery_table.util_resource_cost_daily,
+                google_bigquery_table.util_settings, google_bigquery_table.vw_util_projects, google_bigquery_table.vw_util_daily]
+}
+
 resource "google_bigquery_table" "vw_util_recommendations" {
   count               = local.util_enabled
   project             = local.project_id
@@ -311,7 +384,7 @@ resource "google_bigquery_table" "vw_util_recommendations" {
     query          = templatefile("${path.module}/sql/utilization/bqvw_util_recommendations.sql", local.util_sql_vars)
     use_legacy_sql = false
   }
-  depends_on = [google_bigquery_table.vw_util_bigtable_recommendations]
+  depends_on = [google_bigquery_table.vw_util_bigtable_recommendations, google_bigquery_table.vw_util_service_recommendations]
 }
 
 # --- Collector job (shared image and service account, MODE=utilization) ---------------------

@@ -70,7 +70,8 @@ DRY_RUN, ACCESS_TOKEN and:
   UTIL_TABLE          Hourly table (default util_metrics_hourly)
   UTIL_STATE_TABLE    Per-service "collected through" marks, so services with no resources aren't re-read
                       every run (default util_collector_state)
-  UTIL_SERVICES       Comma-separated services to collect (default bigtable)
+  UTIL_SERVICES       Comma-separated services to collect: bigtable, spanner, pubsub, storage, logging
+                      (default bigtable; networking is billing-only and needs no collection)
   UTIL_BACKFILL_DAYS  History to read when a service has no rows yet (default 42; Cloud Monitoring keeps
                       full-resolution data for 6 weeks)
   UTIL_REFETCH_HOURS  Hours re-read on every run to pick up late points (default 3)
@@ -221,6 +222,20 @@ SCHEMA = (
 BT = "bigtable.googleapis.com/"
 BT_CLUSTER = {"resource_type": "bigtable_cluster", "project_id": "resource.project_id", "location": "resource.zone",
               "parent_id": "resource.instance", "resource_id": "resource.cluster"}
+SP = "spanner.googleapis.com/"
+SP_INSTANCE = {"resource_type": "spanner_instance", "project_id": "resource.project_id", "location": "resource.location",
+               "parent_id": "resource.instance_config", "resource_id": "resource.instance_id"}
+SP_GROUP = ["resource.project_id", "resource.location", "resource.instance_config", "resource.instance_id"]
+PS = "pubsub.googleapis.com/"
+PS_SUB = {"resource_type": "pubsub_subscription", "project_id": "resource.project_id", "resource_id": "resource.subscription_id"}
+PS_TOPIC = {"resource_type": "pubsub_topic", "project_id": "resource.project_id", "resource_id": "resource.topic_id"}
+GCS = "storage.googleapis.com/"
+GCS_BUCKET = {"resource_type": "gcs_bucket", "project_id": "resource.project_id", "location": "resource.location",
+              "resource_id": "resource.bucket_name"}
+GCS_GROUP = ["resource.project_id", "resource.location", "resource.bucket_name"]
+LOG = "logging.googleapis.com/"
+LOG_BUCKET = {"resource_type": "log_bucket", "project_id": "resource.project_id", "location": "metric.log_bucket_location",
+              "resource_id": "metric.log_bucket_id"}
 UTIL_METRICS = {
     "bigtable": [
         {"metric": "node_count", "type": BT + "cluster/node_count", "aggs": ("mean", "max")},
@@ -240,9 +255,68 @@ UTIL_METRICS = {
         {"metric": "table_bytes_used", "type": BT + "table/bytes_used", "aggs": ("mean",),
          "ids": dict(BT_CLUSTER, resource_type="bigtable_table", sub_id="resource.table")},
     ],
+    "spanner": [
+        {"metric": "processing_units", "type": SP + "instance/processing_units", "aggs": ("mean", "max")},
+        {"metric": "autoscaling_min_pu", "type": SP + "instance/autoscaling/min_processing_units", "aggs": ("mean",)},
+        {"metric": "autoscaling_max_pu", "type": SP + "instance/autoscaling/max_processing_units", "aggs": ("mean",)},
+        {"metric": "autoscaling_hp_cpu_target", "type": SP + "instance/autoscaling/high_priority_cpu_utilization_target",
+         "aggs": ("mean",)},
+        {"metric": "autoscaling_storage_target", "type": SP + "instance/autoscaling/storage_utilization_target",
+         "aggs": ("mean",)},
+        # CPU metrics are per database: summed to the instance (high priority = what Google's sizing guidance uses)
+        {"metric": "cpu_high_priority", "type": SP + "instance/cpu/utilization_by_priority", "aggs": ("mean", "max"),
+         "filter": 'metric.labels.priority = "high"', "group": SP_GROUP},
+        {"metric": "cpu_total", "type": SP + "instance/cpu/utilization", "aggs": ("mean", "max"), "group": SP_GROUP},
+        {"metric": "cpu_smoothed", "type": SP + "instance/cpu/smoothed_utilization", "aggs": ("mean", "max"), "group": SP_GROUP},
+        {"metric": "storage_used", "type": SP + "instance/storage/used_bytes", "aggs": ("mean", "max"), "group": SP_GROUP},
+        {"metric": "storage_limit_per_pu", "type": SP + "instance/storage/limit_bytes_per_processing_unit", "aggs": ("mean",),
+         "group": SP_GROUP, "reducer": "REDUCE_MAX"},
+    ],
+    "pubsub": [
+        {"metric": "sub_undelivered", "type": PS + "subscription/num_undelivered_messages", "aggs": ("mean", "max"), "ids": PS_SUB},
+        {"metric": "sub_oldest_unacked_age", "type": PS + "subscription/oldest_unacked_message_age", "aggs": ("mean", "max"),
+         "ids": PS_SUB},
+        {"metric": "sub_backlog_bytes", "type": PS + "subscription/backlog_bytes", "aggs": ("mean", "max"), "ids": PS_SUB},
+        {"metric": "sub_retained_acked_bytes", "type": PS + "subscription/retained_acked_bytes", "aggs": ("mean", "max"),
+         "ids": PS_SUB},
+        {"metric": "sub_acks", "type": PS + "subscription/ack_message_count", "aggs": ("sum",), "ids": PS_SUB,
+         "group": ["resource.project_id", "resource.subscription_id"]},
+        {"metric": "sub_sent", "type": PS + "subscription/sent_message_count", "aggs": ("sum",), "ids": PS_SUB,
+         "group": ["resource.project_id", "resource.subscription_id"]},
+        {"metric": "topic_publish_requests", "type": PS + "topic/send_request_count", "aggs": ("sum",), "ids": PS_TOPIC,
+         "group": ["resource.project_id", "resource.topic_id"]},
+        {"metric": "topic_bytes", "type": PS + "topic/byte_cost", "aggs": ("sum",), "ids": PS_TOPIC,
+         "group": ["resource.project_id", "resource.topic_id"]},
+        {"metric": "topic_retained_bytes", "type": PS + "topic/retained_bytes", "aggs": ("mean", "max"), "ids": PS_TOPIC},
+    ],
+    "storage": [
+        # Bytes per storage class and object type (live-object, noncurrent-object, soft-deleted-object, ...)
+        {"metric": "bucket_bytes", "type": GCS + "storage/v2/total_bytes", "aggs": ("mean",),
+         "ids": dict(GCS_BUCKET, sub_id=["metric.storage_class", "metric.type"])},
+        {"metric": "bucket_objects", "type": GCS + "storage/v2/total_count", "aggs": ("mean",), "group": GCS_GROUP},
+        {"metric": "bucket_sent_bytes", "type": GCS + "network/sent_bytes_count", "aggs": ("sum",), "group": GCS_GROUP},
+        {"metric": "bucket_requests", "type": GCS + "api/request_count", "aggs": ("sum",), "group": GCS_GROUP},
+    ],
+    "logging": [
+        # Ingested log bytes per project x log name x severity x monitored resource type. (Cloud Monitoring
+        # filters can't exclude a resource type; the views skip k8s_container here and use k8s_log_bytes.)
+        {"metric": "log_bytes", "type": LOG + "byte_count", "aggs": ("sum",),
+         "group": ["resource.project_id", "metric.log", "metric.severity", "resource.type"],
+         "ids": {"resource_type": "logging_log", "project_id": "resource.project_id", "parent_id": "resource.type",
+                 "resource_id": "metric.log", "sub_id": "metric.severity"}},
+        # GKE container logs are all named stdout / stderr: group them by cluster x namespace instead
+        {"metric": "k8s_log_bytes", "type": LOG + "byte_count", "aggs": ("sum",), "filter": 'resource.type = "k8s_container"',
+         "group": ["resource.project_id", "resource.location", "resource.cluster_name", "resource.namespace_name", "metric.severity"],
+         "ids": {"resource_type": "k8s_namespace_logs", "project_id": "resource.project_id", "location": "resource.location",
+                 "parent_id": "resource.cluster_name", "resource_id": "resource.namespace_name", "sub_id": "metric.severity"}},
+        {"metric": "bucket_ingested_bytes", "type": LOG + "billing/log_bucket_bytes_ingested", "aggs": ("sum",),
+         "group": ["resource.project_id", "metric.log_bucket_location", "metric.log_bucket_id"], "ids": LOG_BUCKET},
+        {"metric": "bucket_stored_bytes", "type": LOG + "billing/bytes_stored", "aggs": ("mean",),
+         "group": ["resource.project_id", "metric.log_bucket_location", "metric.log_bucket_id"], "ids": LOG_BUCKET},
+    ],
 }
-UTIL_DEFAULT_IDS = {"bigtable": BT_CLUSTER}
-UTIL_ALIGNERS = {"mean": "ALIGN_MEAN", "max": "ALIGN_MAX"}
+UTIL_DEFAULT_IDS = {"bigtable": BT_CLUSTER, "spanner": SP_INSTANCE, "pubsub": PS_SUB, "storage": GCS_BUCKET, "logging": LOG_BUCKET}
+UTIL_ALIGNERS = {"mean": "ALIGN_MEAN", "max": "ALIGN_MAX", "sum": "ALIGN_SUM"}
 UTIL_SCHEMA = [
     {"name": "hour", "type": "TIMESTAMP", "mode": "REQUIRED"},
     {"name": "service", "type": "STRING", "mode": "REQUIRED"},
@@ -258,6 +332,7 @@ UTIL_SCHEMA = [
     {"name": "value_max", "type": "FLOAT64"},
     {"name": "collected_at", "type": "TIMESTAMP", "mode": "REQUIRED"},
     {"name": "run_id", "type": "STRING"},
+    {"name": "value_sum", "type": "FLOAT64"},
 ]
 
 
@@ -300,7 +375,9 @@ def rfc3339(t):
 
 
 def field(series, path):
-  """Reads a groupBy field (e.g. resource.zone, metadata.user_labels."k") from a series."""
+  """Reads a groupBy field (e.g. resource.zone, resource.type, metadata.user_labels."k") from a series."""
+  if path == "resource.type":
+    return series.get("resource", {}).get("type")
   if path.startswith("resource."):
     return series.get("resource", {}).get("labels", {}).get(path[len("resource."):])
   if path.startswith("metric."):
@@ -644,21 +721,40 @@ def parse_ts(s):
 
 
 def collect_util_metric(svc, spec, metrics_project, start, end, tok, out, run_id, collected_at):
-  """Adds hourly mean / max points of one metric to `out` (keyed by hour x resource x metric)."""
+  """Adds hourly mean / max / sum points of one metric to `out` (keyed by hour x resource x metric).
+  Optional spec keys: filter (added to the metric filter), group (+ reducer, default REDUCE_SUM) to combine
+  series, e.g. per-database CPU into one instance value; list-valued ids are joined with '|'."""
   ids = spec.get("ids") or UTIL_DEFAULT_IDS[svc]
+
+  def ident_of(s):
+    res = {}
+    for k, v in ids.items():
+      if k == "resource_type":
+        res[k] = v
+      elif isinstance(v, list):
+        parts = [field(s, p) for p in v]
+        res[k] = "|".join(p or "" for p in parts) if any(parts) else None
+      else:
+        res[k] = field(s, v)
+    return res
+
+  flt = f'metric.type = "{spec["type"]}"' + (f' AND {spec["filter"]}' if spec.get("filter") else "")
   for agg in spec["aggs"]:
-    params = [("filter", f'metric.type = "{spec["type"]}"'),
+    params = [("filter", flt),
               ("interval.startTime", rfc3339(start)), ("interval.endTime", rfc3339(end)),
               ("aggregation.alignmentPeriod", "3600s"),
               ("aggregation.perSeriesAligner", UTIL_ALIGNERS[agg]),
               ("pageSize", "100000")]
+    if spec.get("group"):
+      params += [("aggregation.crossSeriesReducer", spec.get("reducer", "REDUCE_SUM"))]
+      params += [("aggregation.groupByFields", g) for g in spec["group"]]
     page = None
     while True:
       q = params + ([("pageToken", page)] if page else [])
       url = f"https://monitoring.googleapis.com/v3/projects/{metrics_project}/timeSeries?" + urllib.parse.urlencode(q)
       resp = http("GET", url, tok)
       for s in resp.get("timeSeries", []):
-        ident = {k: (field(s, v) if k != "resource_type" else v) for k, v in ids.items()}
+        ident = ident_of(s)
         attrs = json.dumps((s.get("metric", {}).get("labels") or {}), sort_keys=True)
         for p in s.get("points", []):
           hour = parse_ts(p["interval"]["endTime"]) - dt.timedelta(hours=1)
@@ -673,7 +769,8 @@ def collect_util_metric(svc, spec, metrics_project, start, end, tok, out, run_id
             row = out[key] = {"hour": key[0], "service": svc, "metric": spec["metric"],
                               "project_id": key[2], "location": key[3], "resource_type": ident.get("resource_type"),
                               "parent_id": key[4], "resource_id": key[5], "sub_id": key[6], "attrs": attrs,
-                              "value_mean": None, "value_max": None, "collected_at": collected_at, "run_id": run_id}
+                              "value_mean": None, "value_max": None, "value_sum": None,
+                              "collected_at": collected_at, "run_id": run_id}
           row["value_" + agg] = val
       page = resp.get("nextPageToken")
       if not page:

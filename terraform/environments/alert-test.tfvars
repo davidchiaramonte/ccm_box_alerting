@@ -33,7 +33,7 @@ enable_recommendations_in_alerts = false # true = add active Recommender recomme
 
 # Utilization + right-sizing (optional, utilization/README.md)
 # enable_utilization              = true
-# utilization_services            = ["bigtable"]
+# utilization_services            = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking"]
 # utilization_metrics_projects    = ["<metrics-scope-project>"]
 # raw_billing_detailed_table_name = ""   # empty = derived from raw_billing_table_name
 

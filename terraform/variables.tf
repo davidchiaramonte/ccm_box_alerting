@@ -312,12 +312,12 @@ variable "enable_utilization" {
 }
 
 variable "utilization_services" {
-  description = "Services to collect and size. Supported: bigtable (more in later releases)."
+  description = "Services to collect and size: bigtable, spanner, pubsub, storage, logging (Cloud Monitoring + billing export) and networking (billing export only: Networking plus the network SKUs of Compute Engine and Cloud Storage)."
   type        = list(string)
-  default     = ["bigtable"]
+  default     = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking"]
   validation {
-    condition     = length(var.utilization_services) > 0 && alltrue([for s in var.utilization_services : contains(["bigtable"], s)])
-    error_message = "utilization_services: supported values are bigtable."
+    condition     = length(var.utilization_services) > 0 && alltrue([for s in var.utilization_services : contains(["bigtable", "spanner", "pubsub", "storage", "logging", "networking"], s)])
+    error_message = "utilization_services: supported values are bigtable, spanner, pubsub, storage, logging, networking."
   }
 }
 

@@ -29,9 +29,9 @@ enable_realtime_cost      = false  # set true to redeploy the sandbox test
 realtime_metrics_projects = ["dsc-sandbox-474521"]
 enable_realtime_alerts    = false  # Slack webhook: add a version to secret ccm-rt-slack-webhook-np
 
-# Utilization + right-sizing (utilization/README.md). Sandbox test of phase 1 (Bigtable).
+# Utilization + right-sizing (utilization/README.md). Sandbox test of phases 1-2.
 enable_utilization   = true
-utilization_services = ["bigtable"]
+utilization_services = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking"]
 
 # Daily anomaly alert timing (UTC). It must run after the CCM pipeline (default 03:00 local = 10:00-11:00 UTC for
 # Pacific time). Preferred: have the CCM pipeline call it as soon as it finishes by setting, in the CCM tfvars,
