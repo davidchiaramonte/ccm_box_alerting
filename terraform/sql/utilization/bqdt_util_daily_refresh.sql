@@ -12,7 +12,10 @@
    2. util_resource_cost_daily: per-resource daily cost of the in-scope services from the
       DETAILED (resource-level) billing export, net cost = cost + all credits except
       promotions (the CCM toolkit's definition). With the networking service enabled, network
-      SKUs of Compute Engine and Cloud Storage are attributed to 'networking' (not counted twice). Rebuilds
+      SKUs of Compute Engine and Cloud Storage are attributed to 'networking' (not counted twice); GKE node
+      VMs and their disks (label goog-k8s-cluster-name) and Kubernetes Engine fees go to 'gke' when it is
+      enabled, other Compute Engine SKUs to 'compute'. The GKE cluster / node pool and Dataflow job ID labels
+      are kept per row. Rebuilds
       the last ${cost_rebuild_days} usage days, or ${cost_backfill_days} days on the first run and after a service is added
       (util_collector_state rows 'cost:<service>' record the services already backfilled). Only the
       export partitions of those days are scanned.
@@ -59,7 +62,8 @@ BEGIN
   INSERT INTO `${dataset}.util_resource_cost_daily`
     (usage_date, service, service_description, project_id, project_name, env_label, region, zone,
      resource_global_name, resource_name, sku_id, sku_description, pricing_unit, cost_class,
-     usage_amount, gross_cost, net_cost, cud_credits, spend_cud_usage, refreshed_at)
+     usage_amount, gross_cost, net_cost, cud_credits, spend_cud_usage, refreshed_at,
+     k8s_cluster, k8s_node_pool, dataflow_job_id)
   SELECT
     DATE(usage_start_time, '${time_zone}') AS usage_date,
     ${billing_service_expr} AS service,
@@ -77,7 +81,11 @@ BEGIN
     SUM((SELECT IFNULL(SUM(c.amount), 0) FROM UNNEST(credits) AS c
          WHERE c.type IN ('COMMITTED_USAGE_DISCOUNT', 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE', 'FEE_UTILIZATION_OFFSET'))),
     LOGICAL_OR(IFNULL(consumption_model.description, 'Default') NOT IN ('Default', '')),
-    CURRENT_TIMESTAMP()
+    CURRENT_TIMESTAMP(),
+    -- GKE node VMs and Dataflow jobs carry these system labels (MAX ignores rows without them)
+    MAX((SELECT l.value FROM UNNEST(labels) AS l WHERE l.key = 'goog-k8s-cluster-name' LIMIT 1)),
+    MAX((SELECT l.value FROM UNNEST(labels) AS l WHERE l.key = 'goog-k8s-node-pool-name' LIMIT 1)),
+    MAX((SELECT l.value FROM UNNEST(labels) AS l WHERE l.key = 'goog-dataflow-job-id' LIMIT 1))
   FROM `${detailed_export}`
   WHERE _PARTITIONTIME >= TIMESTAMP_SUB(TIMESTAMP(v_cost_from), INTERVAL 1 DAY)
     AND DATE(usage_start_time, '${time_zone}') >= v_cost_from

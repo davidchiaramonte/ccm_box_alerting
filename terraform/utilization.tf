@@ -7,8 +7,9 @@
 #     account as the real-time collector, MODE=utilization), run hourly by   #
 #     Cloud Scheduler; the first run backfills utilization_backfill_days     #
 #   - Daily scheduled query: daily rollup + per-resource cost                #
-# Services: utilization_services - bigtable, spanner, pubsub, storage, logging (Cloud Monitoring +   #
-# billing) and networking (billing only). See utilization/README.md.         #
+# Services: utilization_services - bigtable, spanner, pubsub, storage, logging, gke, dataflow (Cloud    #
+# Monitoring + billing), compute and networking (billing only), plus Recommender rows (optional).    #
+# See utilization/README.md.                                                 #
 ##############################################################################
 
 locals {
@@ -17,31 +18,43 @@ locals {
   util_metrics_projects = length(var.utilization_metrics_projects) > 0 ? var.utilization_metrics_projects : local.rt_metrics_projects
   util_detailed_table   = var.raw_billing_detailed_table_name != "" ? var.raw_billing_detailed_table_name : replace(var.raw_billing_table_name, "gcp_billing_export_v1_", "gcp_billing_export_resource_v1_")
   util_detailed_export  = "${var.raw_billing_project_id}.${var.raw_billing_dataset_name}.${local.util_detailed_table}"
-  # Billing export service.description values per utilization service (networking: see below)
+  # Billing export service.description values per utilization service (networking, gke: see below)
   util_billing_services = {
     bigtable = ["Cloud Bigtable"]
     spanner  = ["Cloud Spanner", "Spanner"]
     pubsub   = ["Cloud Pub/Sub"]
     storage  = ["Cloud Storage"]
     logging  = ["Cloud Logging"]
+    compute  = ["Compute Engine"]
+    dataflow = ["Dataflow", "Cloud Dataflow"]
   }
   util_billing_descriptions = distinct(flatten([for s in var.utilization_services : lookup(local.util_billing_services, s, [])]))
   # networking = the Networking service plus the network SKUs of Compute Engine and Cloud Storage (data
   # transfer, egress, load balancing, NAT, IP addresses, ...). Checked first, so those SKUs are not
-  # counted under storage.
+  # counted under storage or compute.
   util_network_enabled   = contains(var.utilization_services, "networking")
   util_network_sku_regex = "network|data transfer|egress|download|load balanc|cloud nat|interconnect|vpn|cdn|external ip|static ip|ip charge|ip address"
   util_network_condition = "(service.description = 'Networking' OR (service.description IN ('Compute Engine', 'Cloud Storage') AND REGEXP_CONTAINS(LOWER(sku.description), r'${local.util_network_sku_regex}')))"
+  # gke = Kubernetes Engine fees plus the Compute Engine VMs and disks of GKE nodes (label goog-k8s-cluster-name).
+  # Checked after networking and before compute.
+  util_gke_enabled   = contains(var.utilization_services, "gke")
+  util_gke_condition = "(service.description = 'Kubernetes Engine' OR (service.description = 'Compute Engine' AND EXISTS (SELECT 1 FROM UNNEST(labels) AS gl WHERE gl.key = 'goog-k8s-cluster-name')))"
   util_billing_service_expr = join(" ", concat(
     ["CASE"],
     local.util_network_enabled ? ["WHEN ${local.util_network_condition} THEN 'networking'"] : [],
+    local.util_gke_enabled ? ["WHEN ${local.util_gke_condition} THEN 'gke'"] : [],
     flatten([for s in var.utilization_services : [for d in lookup(local.util_billing_services, s, []) : "WHEN service.description = '${d}' THEN '${s}'"]]),
     ["END"]
   ))
   util_billing_filter = join(" OR ", concat(
     length(local.util_billing_descriptions) > 0 ? ["service.description IN (${join(", ", formatlist("'%s'", local.util_billing_descriptions))})"] : [],
-    local.util_network_enabled ? [local.util_network_condition] : []
+    local.util_network_enabled ? [local.util_network_condition] : [],
+    local.util_gke_enabled ? [local.util_gke_condition] : []
   ))
+  # Recommender rows (vw_util_recommender): the CCM toolkit's vw_active_recommendations, or an override
+  util_recommendations_view = var.utilization_include_recommendations ? (
+    var.utilization_recommendations_view != "" ? var.utilization_recommendations_view : "${local.project_id}.${local.gcp_billing_dataset_id}.vw_active_recommendations"
+  ) : ""
   util_sql_vars = {
     dataset              = local.util_dataset_fqn
     detailed_export      = local.util_detailed_export
@@ -57,6 +70,7 @@ locals {
     window_days          = var.utilization_window_days
     services             = var.utilization_services
     services_list        = join(", ", formatlist("'%s'", var.utilization_services))
+    recommendations_view = local.util_recommendations_view
   }
   util_labels = { environment = var.environment, component = "utilization" }
   # The collector image and service account are shared by real-time cost and utilization
@@ -175,6 +189,9 @@ resource "google_bigquery_table" "util_resource_cost_daily" {
     { name = "cud_credits", type = "FLOAT64", description = "Resource / spend-based CUD credits and fee offsets" },
     { name = "spend_cud_usage", type = "BOOL", description = "Usage billed under a spend-based CUD consumption model" },
     { name = "refreshed_at", type = "TIMESTAMP" },
+    { name = "k8s_cluster", type = "STRING", description = "GKE cluster (label goog-k8s-cluster-name)" },
+    { name = "k8s_node_pool", type = "STRING", description = "GKE node pool (label goog-k8s-node-pool-name)" },
+    { name = "dataflow_job_id", type = "STRING", description = "Dataflow job (label goog-dataflow-job-id)" },
   ])
 }
 
@@ -323,7 +340,24 @@ resource "google_bigquery_table" "vw_util_bigtable_recommendations" {
                 google_bigquery_table.util_settings]
 }
 
-# Phase 2 services: one daily (dashboard) view and one recommendations view each
+# Recommender rows for compute, gke, storage and dataflow (empty unless utilization_include_recommendations)
+resource "google_bigquery_table" "vw_util_recommender" {
+  count               = local.util_enabled
+  project             = local.project_id
+  dataset_id          = google_bigquery_dataset.utilization[0].dataset_id
+  table_id            = "vw_util_recommender"
+  description         = "Google Cloud Recommender recommendations (from the CCM toolkit's vw_active_recommendations) in the common recommendations shape"
+  deletion_protection = false
+  labels              = local.util_labels
+  view {
+    query          = templatefile("${path.module}/sql/utilization/bqvw_util_recommender.sql", local.util_sql_vars)
+    use_legacy_sql = false
+  }
+  depends_on = [google_bigquery_table.util_resource_cost_daily, google_bigquery_table.util_settings,
+                google_bigquery_table.vw_util_projects]
+}
+
+# Phase 2-3 services: one daily (dashboard) view and one recommendations view each
 locals {
   util_phase2_views = {
     spanner_daily              = { service = "spanner", description = "Spanner instance utilization (processing units, CPU, storage) and cost per day (dashboard view)" }
@@ -331,11 +365,17 @@ locals {
     pubsub_daily               = { service = "pubsub", description = "Pub/Sub subscription and topic activity, backlog and cost per day (dashboard view)" }
     pubsub_recommendations     = { service = "pubsub", description = "Pub/Sub recommendations (unused subscriptions / topics, backlog, retained messages)" }
     storage_daily              = { service = "storage", description = "Cloud Storage bucket bytes per class, reads and cost per day (dashboard view)" }
-    storage_recommendations    = { service = "storage", description = "Cloud Storage recommendations (colder storage class)" }
+    storage_recommendations    = { service = "storage", description = "Cloud Storage recommendations (colder storage class; Recommender soft delete, Anywhere Cache)" }
     logging_daily              = { service = "logging", description = "Cloud Logging volume per log, GKE namespace and log bucket, and bucket cost per day (dashboard view)" }
     logging_recommendations    = { service = "logging", description = "Cloud Logging recommendations (exclusion candidates, long retention)" }
     networking_daily           = { service = "networking", description = "Network cost per day by traffic class (billing export; dashboard view)" }
     networking_recommendations = { service = "networking", description = "Networking review items (inter-zone traffic)" }
+    compute_daily              = { service = "compute", description = "Compute Engine cost per day by VM, disk and SKU type outside GKE (billing export; dashboard view)" }
+    compute_recommendations    = { service = "compute", description = "Compute Engine recommendations (Recommender: machine type, idle resources, MIGs, commitments)" }
+    gke_daily                  = { service = "gke", description = "GKE node pool capacity, requests, usage and cost per day (dashboard view)" }
+    gke_recommendations        = { service = "gke", description = "GKE recommendations (over-provisioned node pools; Recommender)" }
+    dataflow_daily             = { service = "dataflow", description = "Dataflow job workers, vCPUs, worker utilization and cost per day (dashboard view)" }
+    dataflow_recommendations   = { service = "dataflow", description = "Dataflow recommendations (under-utilized workers; Recommender)" }
   }
 }
 
@@ -369,7 +409,8 @@ resource "google_bigquery_table" "vw_util_service_recommendations" {
     use_legacy_sql = false
   }
   depends_on = [google_bigquery_table.util_metrics_hourly, google_bigquery_table.util_resource_cost_daily,
-                google_bigquery_table.util_settings, google_bigquery_table.vw_util_projects, google_bigquery_table.vw_util_daily]
+                google_bigquery_table.util_settings, google_bigquery_table.vw_util_projects, google_bigquery_table.vw_util_daily,
+                google_bigquery_table.vw_util_recommender]
 }
 
 resource "google_bigquery_table" "vw_util_recommendations" {

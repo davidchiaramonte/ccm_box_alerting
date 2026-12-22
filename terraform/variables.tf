@@ -312,13 +312,25 @@ variable "enable_utilization" {
 }
 
 variable "utilization_services" {
-  description = "Services to collect and size: bigtable, spanner, pubsub, storage, logging (Cloud Monitoring + billing export) and networking (billing export only: Networking plus the network SKUs of Compute Engine and Cloud Storage)."
+  description = "Services to collect and size: bigtable, spanner, pubsub, storage, logging, gke, dataflow (Cloud Monitoring + billing export), compute and networking (billing export only; networking = Networking plus the network SKUs of Compute Engine and Cloud Storage). With utilization_include_recommendations = true, compute, gke, storage and dataflow also get Recommender rows."
   type        = list(string)
-  default     = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking"]
+  default     = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking", "compute", "gke", "dataflow"]
   validation {
-    condition     = length(var.utilization_services) > 0 && alltrue([for s in var.utilization_services : contains(["bigtable", "spanner", "pubsub", "storage", "logging", "networking"], s)])
-    error_message = "utilization_services: supported values are bigtable, spanner, pubsub, storage, logging, networking."
+    condition     = length(var.utilization_services) > 0 && alltrue([for s in var.utilization_services : contains(["bigtable", "spanner", "pubsub", "storage", "logging", "networking", "compute", "gke", "dataflow"], s)])
+    error_message = "utilization_services: supported values are bigtable, spanner, pubsub, storage, logging, networking, compute, gke, dataflow."
   }
+}
+
+variable "utilization_include_recommendations" {
+  description = "Blend Google Cloud Recommender recommendations for Compute Engine, GKE, Cloud Storage and Dataflow into vw_util_recommendations (source = RECOMMENDER). Requires the CCM toolkit with enable_recommendations = true (vw_active_recommendations in the billing dataset), as enable_recommendations_in_alerts does."
+  type        = bool
+  default     = false
+}
+
+variable "utilization_recommendations_view" {
+  description = "Override for the active-recommendations view, as project.dataset.view (same columns as the CCM toolkit's vw_active_recommendations). Empty = vw_active_recommendations in the billing dataset."
+  type        = string
+  default     = ""
 }
 
 variable "utilization_dataset_id" {

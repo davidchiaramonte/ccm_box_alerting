@@ -35,7 +35,8 @@ enable_recommendations_in_alerts = false # true = add active Recommender recomme
 # Needs (see the architecture guide): Monitoring Viewer for gsvc-ccm-rt-collector-pd on the metrics-scope project,
 # and BigQuery Data Viewer on the billing export dataset for gsvc-ccm-scheduler-pd (detailed export).
 enable_utilization              = true
-utilization_services            = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking"]
+utilization_services            = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking", "compute", "gke", "dataflow"]
+utilization_include_recommendations = true  # Recommender rows for Compute Engine, GKE, Cloud Storage, Dataflow (needs CCM enable_recommendations = true, B2)
 utilization_metrics_projects    = ["your-metrics-scope-project"]  # TODO Box: metrics-scope project covering all projects with these services
 raw_billing_detailed_table_name = "gcp_billing_export_resource_v1_00CAC5_15E646_D9FCCE"  # Box detailed export (same dataset)
 # Environment: project label "env" if set, else box-prod- / box-stg- / box-dev- patterns (defaults)

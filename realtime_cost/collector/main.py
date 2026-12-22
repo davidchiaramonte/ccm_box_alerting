@@ -70,8 +70,8 @@ DRY_RUN, ACCESS_TOKEN and:
   UTIL_TABLE          Hourly table (default util_metrics_hourly)
   UTIL_STATE_TABLE    Per-service "collected through" marks, so services with no resources aren't re-read
                       every run (default util_collector_state)
-  UTIL_SERVICES       Comma-separated services to collect: bigtable, spanner, pubsub, storage, logging
-                      (default bigtable; networking is billing-only and needs no collection)
+  UTIL_SERVICES       Comma-separated services to collect: bigtable, spanner, pubsub, storage, logging, gke,
+                      dataflow (default bigtable; networking and compute are billing-only and need no collection)
   UTIL_BACKFILL_DAYS  History to read when a service has no rows yet (default 42; Cloud Monitoring keeps
                       full-resolution data for 6 weeks)
   UTIL_REFETCH_HOURS  Hours re-read on every run to pick up late points (default 3)
@@ -236,6 +236,14 @@ GCS_GROUP = ["resource.project_id", "resource.location", "resource.bucket_name"]
 LOG = "logging.googleapis.com/"
 LOG_BUCKET = {"resource_type": "log_bucket", "project_id": "resource.project_id", "location": "metric.log_bucket_location",
               "resource_id": "metric.log_bucket_id"}
+K8S = "kubernetes.io/"
+GKE_POOL_LABEL = 'metadata.user_labels."cloud.google.com/gke-nodepool"'
+GKE_POOL = {"resource_type": "gke_node_pool", "project_id": "resource.project_id", "location": "resource.location",
+            "parent_id": "resource.cluster_name", "resource_id": GKE_POOL_LABEL}
+GKE_POOL_GROUP = ["resource.project_id", "resource.location", "resource.cluster_name", GKE_POOL_LABEL]
+DF = "dataflow.googleapis.com/"
+DF_JOB = {"resource_type": "dataflow_job", "project_id": "resource.project_id", "location": "resource.region",
+          "parent_id": "resource.job_name", "resource_id": "metric.job_id"}
 UTIL_METRICS = {
     "bigtable": [
         {"metric": "node_count", "type": BT + "cluster/node_count", "aggs": ("mean", "max")},
@@ -314,8 +322,35 @@ UTIL_METRICS = {
         {"metric": "bucket_stored_bytes", "type": LOG + "billing/bytes_stored", "aggs": ("mean",),
          "group": ["resource.project_id", "metric.log_bucket_location", "metric.log_bucket_id"], "ids": LOG_BUCKET},
     ],
+    "gke": [
+        # Per node pool (node label cloud.google.com/gke-nodepool): node count, allocatable, used
+        {"metric": "node_count", "type": K8S + "node/cpu/allocatable_cores", "aggs": ("mean",), "group": GKE_POOL_GROUP,
+         "reducer": "REDUCE_COUNT"},
+        {"metric": "cpu_allocatable", "type": K8S + "node/cpu/allocatable_cores", "aggs": ("mean",), "group": GKE_POOL_GROUP},
+        {"metric": "memory_allocatable", "type": K8S + "node/memory/allocatable_bytes", "aggs": ("mean",), "group": GKE_POOL_GROUP},
+        {"metric": "cpu_used", "type": K8S + "node/cpu/core_usage_time", "aggs": ("mean",), "aligners": {"mean": "ALIGN_RATE"},
+         "group": GKE_POOL_GROUP},
+        {"metric": "memory_used", "type": K8S + "node/memory/used_bytes", "aggs": ("mean", "max"),
+         "filter": 'metric.labels.memory_type = "non-evictable"', "group": GKE_POOL_GROUP},
+        # Requests are per container: summed per node, then per node pool through the node -> pool map
+        {"metric": "cpu_requested", "type": K8S + "container/cpu/request_cores", "aggs": ("mean", "max"), "node_pool_join": True},
+        {"metric": "memory_requested", "type": K8S + "container/memory/request_bytes", "aggs": ("mean", "max"),
+         "node_pool_join": True},
+    ],
+    "dataflow": [
+        {"metric": "vcpus", "type": DF + "job/current_num_vcpus", "aggs": ("mean", "max")},
+        {"metric": "workers", "type": DF + "job/active_worker_instances", "aggs": ("mean", "max")},
+        {"metric": "min_workers", "type": DF + "job/min_worker_instances_limit", "aggs": ("mean",)},
+        {"metric": "max_workers", "type": DF + "job/max_worker_instances_limit", "aggs": ("mean",)},
+        # Average CPU of the job's workers (a fraction) and the autoscaling target it was given
+        {"metric": "worker_utilization", "type": DF + "job/aggregated_worker_utilization", "aggs": ("mean", "max")},
+        {"metric": "utilization_hint", "type": DF + "job/worker_utilization_hint", "aggs": ("mean",)},
+        {"metric": "memory_capacity", "type": DF + "job/memory_capacity", "aggs": ("mean",)},
+        {"metric": "system_lag", "type": DF + "job/system_lag", "aggs": ("mean", "max")},
+    ],
 }
-UTIL_DEFAULT_IDS = {"bigtable": BT_CLUSTER, "spanner": SP_INSTANCE, "pubsub": PS_SUB, "storage": GCS_BUCKET, "logging": LOG_BUCKET}
+UTIL_DEFAULT_IDS = {"bigtable": BT_CLUSTER, "spanner": SP_INSTANCE, "pubsub": PS_SUB, "storage": GCS_BUCKET, "logging": LOG_BUCKET,
+                    "gke": GKE_POOL, "dataflow": DF_JOB}
 UTIL_ALIGNERS = {"mean": "ALIGN_MEAN", "max": "ALIGN_MAX", "sum": "ALIGN_SUM"}
 UTIL_SCHEMA = [
     {"name": "hour", "type": "TIMESTAMP", "mode": "REQUIRED"},
@@ -720,11 +755,44 @@ def parse_ts(s):
   return dt.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc)
 
 
+_POOL_MAPS = {}
+
+
+def gke_node_pools(metrics_project, start, end, tok):
+  """(project, location, cluster, node) -> GKE node pool, from the node label cloud.google.com/gke-nodepool."""
+  key = (metrics_project, start, end)
+  if key not in _POOL_MAPS:
+    pools = {}
+    params = [("filter", f'metric.type = "{K8S}node/cpu/allocatable_cores"'),
+              ("interval.startTime", rfc3339(start)), ("interval.endTime", rfc3339(end)),
+              ("aggregation.alignmentPeriod", "3600s"), ("aggregation.perSeriesAligner", "ALIGN_MEAN"),
+              ("aggregation.crossSeriesReducer", "REDUCE_SUM")]
+    params += [("aggregation.groupByFields", g) for g in
+               ("resource.project_id", "resource.location", "resource.cluster_name", "resource.node_name", GKE_POOL_LABEL)]
+    page = None
+    while True:
+      q = params + [("pageSize", "100000")] + ([("pageToken", page)] if page else [])
+      resp = http("GET", f"https://monitoring.googleapis.com/v3/projects/{metrics_project}/timeSeries?"
+                  + urllib.parse.urlencode(q), tok)
+      for s in resp.get("timeSeries", []):
+        pools[(field(s, "resource.project_id"), field(s, "resource.location"), field(s, "resource.cluster_name"),
+               field(s, "resource.node_name"))] = field(s, GKE_POOL_LABEL)
+      page = resp.get("nextPageToken")
+      if not page:
+        break
+    _POOL_MAPS.clear()
+    _POOL_MAPS[key] = pools
+  return _POOL_MAPS[key]
+
+
 def collect_util_metric(svc, spec, metrics_project, start, end, tok, out, run_id, collected_at):
   """Adds hourly mean / max / sum points of one metric to `out` (keyed by hour x resource x metric).
   Optional spec keys: filter (added to the metric filter), group (+ reducer, default REDUCE_SUM) to combine
-  series, e.g. per-database CPU into one instance value; list-valued ids are joined with '|'."""
+  series, e.g. per-database CPU into one instance value; aligners to override the aligner of an aggregation
+  (e.g. ALIGN_RATE for a cumulative counter); node_pool_join to sum per-container GKE series per node and add
+  the nodes up per node pool; list-valued ids are joined with '|'."""
   ids = spec.get("ids") or UTIL_DEFAULT_IDS[svc]
+  pools = gke_node_pools(metrics_project, start, end, tok) if spec.get("node_pool_join") else None
 
   def ident_of(s):
     res = {}
@@ -739,22 +807,34 @@ def collect_util_metric(svc, spec, metrics_project, start, end, tok, out, run_id
     return res
 
   flt = f'metric.type = "{spec["type"]}"' + (f' AND {spec["filter"]}' if spec.get("filter") else "")
+  group = spec.get("group")
+  if pools is not None:
+    group = ["resource.project_id", "resource.location", "resource.cluster_name", "metadata.system_labels.node_name"]
   for agg in spec["aggs"]:
     params = [("filter", flt),
               ("interval.startTime", rfc3339(start)), ("interval.endTime", rfc3339(end)),
               ("aggregation.alignmentPeriod", "3600s"),
-              ("aggregation.perSeriesAligner", UTIL_ALIGNERS[agg]),
+              ("aggregation.perSeriesAligner", spec.get("aligners", {}).get(agg, UTIL_ALIGNERS[agg])),
               ("pageSize", "100000")]
-    if spec.get("group"):
+    if group:
       params += [("aggregation.crossSeriesReducer", spec.get("reducer", "REDUCE_SUM"))]
-      params += [("aggregation.groupByFields", g) for g in spec["group"]]
+      params += [("aggregation.groupByFields", g) for g in group]
     page = None
     while True:
       q = params + ([("pageToken", page)] if page else [])
       url = f"https://monitoring.googleapis.com/v3/projects/{metrics_project}/timeSeries?" + urllib.parse.urlencode(q)
       resp = http("GET", url, tok)
       for s in resp.get("timeSeries", []):
-        ident = ident_of(s)
+        if pools is not None:
+          # Per-node sum -> the node's pool (nodes gone before the pool map was read are skipped)
+          pool = pools.get((field(s, "resource.project_id"), field(s, "resource.location"), field(s, "resource.cluster_name"),
+                            field(s, "metadata.system_labels.node_name")))
+          if not pool:
+            continue
+          ident = {"resource_type": GKE_POOL["resource_type"], "project_id": field(s, "resource.project_id"),
+                   "location": field(s, "resource.location"), "parent_id": field(s, "resource.cluster_name"), "resource_id": pool}
+        else:
+          ident = ident_of(s)
         attrs = json.dumps((s.get("metric", {}).get("labels") or {}), sort_keys=True)
         for p in s.get("points", []):
           hour = parse_ts(p["interval"]["endTime"]) - dt.timedelta(hours=1)
@@ -771,7 +851,10 @@ def collect_util_metric(svc, spec, metrics_project, start, end, tok, out, run_id
                               "parent_id": key[4], "resource_id": key[5], "sub_id": key[6], "attrs": attrs,
                               "value_mean": None, "value_max": None, "value_sum": None,
                               "collected_at": collected_at, "run_id": run_id}
-          row["value_" + agg] = val
+          if pools is not None:
+            row["value_" + agg] = (row["value_" + agg] or 0) + val  # nodes of the same pool add up
+          else:
+            row["value_" + agg] = val
       page = resp.get("nextPageToken")
       if not page:
         break

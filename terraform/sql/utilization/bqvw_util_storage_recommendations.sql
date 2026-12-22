@@ -9,7 +9,7 @@
                - GiB read per month x retrieval_per_gib (Nearline retrieval; Autoclass has none)
    The bucket's Standard price comes from its storage SKUs in the detailed export, else its location's,
    else the account average. Recommender's own Cloud Storage recommendations (soft delete, Anywhere
-   Cache) join vw_util_recommendations in a later phase.
+   Cache) are added from vw_util_recommender (source = RECOMMENDER).
    ===================================================================================== */
 WITH s AS (
   SELECT
@@ -136,3 +136,5 @@ FROM priced AS p
 CROSS JOIN w
 LEFT JOIN `${dataset}.vw_util_projects` AS pj ON pj.project_id = p.project_id
 WHERE IFNULL(p.std_gib * p.std_price * (1 - p.nearline_ratio) - p.gib_read_month * p.retrieval_per_gib, 1e18) >= IFNULL(p.min_savings, 0)
+UNION ALL
+SELECT * FROM `${dataset}.vw_util_recommender` WHERE service = 'storage'

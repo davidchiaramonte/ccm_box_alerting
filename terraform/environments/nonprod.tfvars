@@ -29,9 +29,13 @@ enable_realtime_cost      = false  # set true to redeploy the sandbox test
 realtime_metrics_projects = ["dsc-sandbox-474521"]
 enable_realtime_alerts    = false  # Slack webhook: add a version to secret ccm-rt-slack-webhook-np
 
-# Utilization + right-sizing (utilization/README.md). Sandbox test of phases 1-2.
+# Utilization + right-sizing (utilization/README.md). Sandbox test of phases 1-3.
 enable_utilization   = true
-utilization_services = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking"]
+utilization_services = ["bigtable", "spanner", "pubsub", "storage", "logging", "networking", "compute", "gke", "dataflow"]
+# Recommender rows: the sandbox runs CCM with enable_recommendations = false (its org has no recommendations),
+# so the test reads sample rows built with the CCM SQL. A real deployment leaves the override empty.
+utilization_include_recommendations = true
+utilization_recommendations_view    = "dsc-sandbox-474521.scratch.util_vw_active_recommendations"
 
 # Daily anomaly alert timing (UTC). It must run after the CCM pipeline (default 03:00 local = 10:00-11:00 UTC for
 # Pacific time). Preferred: have the CCM pipeline call it as soon as it finishes by setting, in the CCM tfvars,

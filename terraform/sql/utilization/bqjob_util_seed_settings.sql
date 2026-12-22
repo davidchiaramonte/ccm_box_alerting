@@ -47,7 +47,15 @@ USING (
     ('logging', 'ingest_price_gib', 0.50, 'List ingestion price per GiB (fallback when the export has no paid ingestion)'),
     ('logging', 'retention_price_gib_month', 0.01, 'List retention price per GiB-month past 30 days (fallback)'),
     ('logging', 'min_monthly_savings', 0, 'Hide COST recommendations below this estimated monthly saving'),
-    ('networking', 'inter_zone_min_monthly', 100, 'INTER_ZONE_HOTSPOT: projects with at least this much inter-zone data transfer cost per month')
+    ('networking', 'inter_zone_min_monthly', 100, 'INTER_ZONE_HOTSPOT: projects with at least this much inter-zone data transfer cost per month'),
+    ('gke', 'fill_target', 0.70, 'GKE_NODEPOOL_OVERPROVISIONED: target share of allocatable CPU / memory requested by pods (95th percentile)'),
+    ('gke', 'min_nodes', 1, 'GKE_NODEPOOL_OVERPROVISIONED: never recommend fewer nodes than this per pool'),
+    ('gke', 'min_monthly_savings', 0, 'Hide COST recommendations below this estimated monthly saving'),
+    ('dataflow', 'utilization_target', 0.60, 'UNDERUTILIZED_WORKERS: target worker utilization (CPU); fires when the 95th percentile is below it'),
+    ('dataflow', 'min_vcpus', 1, 'UNDERUTILIZED_WORKERS: never recommend fewer vCPUs than this per job'),
+    ('dataflow', 'max_system_lag_s', 60, 'UNDERUTILIZED_WORKERS: skip streaming jobs whose system lag p95 is above this (seconds)'),
+    ('dataflow', 'worker_price_vcpu_hour', 0.08, 'List worker price per vCPU-hour incl. memory (fallback before billing data exists)'),
+    ('dataflow', 'min_monthly_savings', 0, 'Hide COST recommendations below this estimated monthly saving')
   ])
 ) AS s
 ON t.service = s.service AND t.setting = s.setting
