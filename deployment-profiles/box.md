@@ -35,7 +35,7 @@
 | Slack app and secrets | One app (bot scopes `chat:write`, `im:write`, `users:read`, `users:read.email`), webhooks for the FinOps channel(s). Box adds `ccm-slack-bot-token-pd`, `ccm-daily-slack-webhook-pd`, `ccm-rt-slack-webhook-pd` | B9 |
 | Owner mapping source | Where Box's project → owner email list comes from, to load `project_owner_mapping` | — |
 | Real-time modules | Whether to turn on `enable_realtime_cost` / `enable_realtime_alerts` (off in `prod.tfvars`) | B6 |
-| CUD alerts | Daily settled and/or real-time `UNUSED_COMMITMENT`. Run query Q9 (spend-based CUD fee SKU names) before turning on the real-time rule | B11, Q9 |
+| CUD alerts | Daily settled and/or real-time `UNUSED_COMMITMENT`. Q9 done (2026-12-23). Box's spend-based pools, one per commitment:<br>• **Without a region:** Compute Flexible, Dataflow, AlloyDB (3-year).<br>• **Regional** (matched since the regional fix): Cloud Run us-west1 (3-year) and us-west4 (3-year and 1-year), and Cloud SQL us-central1, us-west1 and us-west4 (3-year).<br>• **Would alert at the default 10% idle threshold** (30-day totals): AlloyDB (about 57% used), Cloud Run us-west1 (about 76%), Cloud Run us-west4 1-year (about 83%, visible since pools split by term) and Cloud SQL us-west1 (about 89%) | B11 |
 | Utilization acceptance | After deploy, run `utilization/acceptance_compare_bigtable.sql` against Box's Bigtable table | U2 |
 
 ## Decisions and reasons

@@ -85,12 +85,22 @@ classified AS (
   FROM base AS b
 ),
 pool_names AS (
-  -- Commitment pool name: description without "Commitment", "CUD", "dollar based", the term, etc.
-  SELECT s, TRIM(REGEXP_REPLACE(
+  -- Commitment pool name: description without "Commitment", "CUD", "dollar based", the term, etc. A region in
+  -- the name (regional commitments, "Cloud SQL Committed Use Discounts - us-west1 - 3 Year") and the term
+  -- follow ("cloud sql us west1 3y"), so each commitment is its own pool; the same key as the real-time
+  -- reference refresh. Legacy dollar-based names get no term (their credits don't name one reliably).
+  SELECT s,
+         CONCAT(TRIM(REGEXP_REPLACE(
            REGEXP_REPLACE(LOWER(IFNULL(s, '')),
-             r'committed use discounts?|commitments?|\bcuds?\b|\bdiscounts?\b|dollar[ -]based|spend[ -]based|\bv1\b|\bfee\b|\bfor\b|\b[0-9]+[ -]?(years?|yr)\b|\bterm\b',
+             r'committed use discounts?|commitments?|\bcuds?\b|\bdiscounts?\b|dollar[ -]based|spend[ -]based|\bv1\b|\bfee\b|\bfor\b|\b[0-9]+[ -]?(years?|yr)\b|\bterm\b|\b(?:us|europe|asia|australia|northamerica|southamerica|me|africa)-[a-z]+[0-9]+\b',
              ' '),
-           r'[^a-z0-9]+', ' ')) AS pool_name
+           r'[^a-z0-9]+', ' ')),
+           IFNULL(CONCAT(' ', REPLACE(REGEXP_EXTRACT(LOWER(IFNULL(s, '')),
+             r'\b((?:us|europe|asia|australia|northamerica|southamerica|me|africa)-[a-z]+[0-9]+)\b'), '-', ' ')), ''),
+           IFNULL(CONCAT(' ', IF(REGEXP_CONTAINS(LOWER(IFNULL(s, '')), r'dollar[ -]based'), NULL,
+             CONCAT(REGEXP_EXTRACT(LOWER(IFNULL(s, '')), r'\b([0-9]+)[ -]?(?:years?|yr)\b'), 'y'))), '')) AS pool_name,
+         REGEXP_EXTRACT(LOWER(IFNULL(s, '')),
+           r'\b((?:us|europe|asia|australia|northamerica|southamerica|me|africa)-[a-z]+[0-9]+)\b') AS pool_region
   FROM (SELECT DISTINCT sku_description AS s FROM classified WHERE is_spend_fee
         UNION DISTINCT
         SELECT DISTINCT legacy_credit_name FROM classified WHERE legacy_credit_name IS NOT NULL)
@@ -124,7 +134,7 @@ res_daily AS (
 
 -- Spend-based CUDs ---------------------------------------------------------------------------
 spend_fee_hourly AS (
-  SELECT c.usage_hour, CONCAT('SPEND|', n.pool_name) AS pool_key,
+  SELECT c.usage_hour, CONCAT('SPEND|', n.pool_name) AS pool_key, ANY_VALUE(n.pool_region) AS fee_region,
          STRING_AGG(DISTINCT c.sku_description, ' + ' ORDER BY c.sku_description) AS label,
          SUM(c.cost) AS committed_cost, -SUM(c.fee_offset) AS offset_used,
          LOGICAL_AND(REGEXP_CONTAINS(c.sku_description, r'(?i)dollar[ -]based')) AS legacy_name
@@ -152,7 +162,8 @@ legacy_map AS (
     ON p.is_legacy AND (p.pool_key = u.credit_pool OR one.is_single)
 ),
 spend_hourly AS (
-  SELECT f.usage_hour, f.pool_key, ANY_VALUE(f.label) AS label, ANY_VALUE(p.is_legacy) AS is_legacy,
+  SELECT f.usage_hour, f.pool_key, ANY_VALUE(f.label) AS label, ANY_VALUE(f.fee_region) AS fee_region,
+         ANY_VALUE(p.is_legacy) AS is_legacy,
          ANY_VALUE(f.committed_cost) AS committed_cost,
          LEAST(ANY_VALUE(f.committed_cost),
                IF(ANY_VALUE(p.is_legacy), IFNULL(SUM(l.used), 0), ANY_VALUE(f.offset_used))) AS used
@@ -165,7 +176,7 @@ spend_hourly AS (
 spend_daily AS (
   SELECT DATE(usage_hour, '${time_zone}') AS usage_date, 'SPEND' AS commitment_type,
          IF(ANY_VALUE(is_legacy), 'SPEND_LEGACY', 'SPEND_NEW') AS pricing_model, pool_key,
-         ANY_VALUE(label) AS commitment_label, 'global' AS region, '$/h' AS unit,
+         ANY_VALUE(label) AS commitment_label, IFNULL(ANY_VALUE(fee_region), 'global') AS region, '$/h' AS unit,
          COUNT(*) AS commitment_hours,
          AVG(committed_cost) AS committed_avg,
          AVG(GREATEST(0, used)) AS used_avg,

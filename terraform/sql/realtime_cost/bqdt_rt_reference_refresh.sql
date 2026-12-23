@@ -45,9 +45,17 @@
    SKU description and the usage rows' consumption_model.description (new spend-based CUD model)
    or dollar-based credit name (legacy model), with words such as "Commitment", "CUD", "dollar
    based" and the term removed (e.g. "Commitment: Compute Flexible CUDs" and "Compute Flexible
-   CUDs 1 Year" -> "compute flexible"). With a single spend pool, all spend-CUD usage is matched to
-   it. Check rt_ref_commitment_skus.match after the first refresh; unmatched pools are skipped by
-   the real-time rule (the daily settled report still covers them).
+   CUDs 1 Year" -> "compute flexible"). Regional commitments name their region in the fee SKU
+   ("Cloud SQL Committed Use Discounts - us-west1 - 3 Year") but not in the consumption model
+   ("Cloud SQL CUD - 3 Year"): their pool is the name plus the region ("cloud sql us west1"), and
+   only usage in that region matches it (match = 'NAME_REGION'). Each commitment term is its own pool
+   ("... - 1 Year" and "... - 3 Year" fees of the same name and region are two pools), so a partly idle
+   commitment isn't hidden by a busy one. Usage they share is split between them in proportion to the
+   fee utilization offsets each pool absorbed over the lookback (pool_share): neither the live metrics
+   nor the hourly billing rows say which commitment covered which usage. Legacy dollar-based fees keep
+   one pool per name and region (their credits don't name a term reliably). With a single spend pool,
+   all spend-CUD usage is matched to it. Check rt_ref_commitment_skus.match after the first refresh;
+   unmatched pools are skipped by the real-time rule (the daily settled report still covers them).
    ===================================================================================== */
 
 BEGIN
@@ -62,13 +70,31 @@ BEGIN
   DECLARE v_legacy_discount_1y FLOAT64 DEFAULT ${cud_legacy_discount_1y};
   DECLARE v_legacy_discount_3y FLOAT64 DEFAULT ${cud_legacy_discount_3y};
 
-  -- Commitment pool name from a fee SKU description, consumption model or credit name
+  -- Region named in a fee SKU description (regional spend-based commitments, e.g.
+  -- "Cloud SQL Committed Use Discounts - us-west1 - 3 Year"), or NULL
+  CREATE TEMP FUNCTION cud_region(s STRING) AS (
+    REGEXP_EXTRACT(LOWER(IFNULL(s, '')), r'\b((?:us|europe|asia|australia|northamerica|southamerica|me|africa)-[a-z]+[0-9]+)\b')
+  );
+
+  -- Commitment pool name from a fee SKU description, consumption model or credit name (without a region)
   CREATE TEMP FUNCTION cud_pool_name(s STRING) AS (
     TRIM(REGEXP_REPLACE(
       REGEXP_REPLACE(LOWER(IFNULL(s, '')),
-        r'committed use discounts?|commitments?|\bcuds?\b|\bdiscounts?\b|dollar[ -]based|spend[ -]based|\bv1\b|\bfee\b|\bfor\b|\b[0-9]+[ -]?(years?|yr)\b|\bterm\b',
+        r'committed use discounts?|commitments?|\bcuds?\b|\bdiscounts?\b|dollar[ -]based|spend[ -]based|\bv1\b|\bfee\b|\bfor\b|\b[0-9]+[ -]?(years?|yr)\b|\bterm\b|\b(?:us|europe|asia|australia|northamerica|southamerica|me|africa)-[a-z]+[0-9]+\b',
         ' '),
       r'[^a-z0-9]+', ' '))
+  );
+
+  -- Pool key of a spend-based commitment fee: its name, plus its region for regional commitments, plus its
+  -- term ("Cloud SQL Committed Use Discounts - us-west1 - 3 Year" -> "SPEND|cloud sql us west1 3y")
+  CREATE TEMP FUNCTION cud_term(s STRING) AS (
+    -- Legacy dollar-based fees get no term: their usage credits don't name one reliably
+    IF(REGEXP_CONTAINS(LOWER(IFNULL(s, '')), r'dollar[ -]based'), NULL,
+       CONCAT(REGEXP_EXTRACT(LOWER(IFNULL(s, '')), r'\b([0-9]+)[ -]?(?:years?|yr)\b'), 'y'))
+  );
+  CREATE TEMP FUNCTION cud_pool_key(s STRING) AS (
+    CONCAT('SPEND|', cud_pool_name(s), IFNULL(CONCAT(' ', REPLACE(cud_region(s), '-', ' ')), ''),
+           IFNULL(CONCAT(' ', cud_term(s)), ''))
   );
 
   CREATE TEMP TABLE billing_hourly AS
@@ -199,33 +225,68 @@ BEGIN
 
   -- Which SKUs consume each spend-based commitment pool, and the factor that turns their gross cost
   -- into commitment-fee dollars (new model: covered usage is already at the discounted price, 1.0;
-  -- legacy model: 1 - discount). Matched by pool name (caveat R9), or to the only pool there is.
+  -- legacy model: 1 - discount). Matched by pool name (caveat R9): regional pools only to usage in their
+  -- region (NAME_REGION), others to usage anywhere (NAME), or to the only pool there is (SINGLE_POOL).
+  -- Usage that several pools could cover (1-year and 3-year commitments) is shared by pool_share.
   CREATE OR REPLACE TABLE `${rt_dataset}.rt_ref_commitment_skus`
   OPTIONS (description = 'SKUs that consume each spend-based commitment pool, learned from the billing export (refreshed hourly)')
   AS
   WITH pools AS (
-    SELECT DISTINCT CONCAT('SPEND|', cud_pool_name(c.sku_description)) AS pool_key
-    FROM sku_class AS c WHERE c.is_spend_commitment_fee
+    SELECT cud_pool_key(b.sku_description) AS pool_key,
+           ANY_VALUE(cud_pool_name(b.sku_description)) AS name,
+           ANY_VALUE(cud_region(b.sku_description)) AS fee_region,
+           GREATEST(0, -SUM(b.fee_offset_credits)) AS offset_weight,  -- usage the pool absorbed (new model)
+           SUM(b.gross_cost) AS fee_weight                              -- its size, when no pool has offsets
+    FROM billing_hourly AS b JOIN sku_class AS c USING (service, sku_id, sku_description)
+    WHERE c.is_spend_commitment_fee
+    GROUP BY 1
   ),
   usage_side AS (
-    SELECT sku_id, region, CONCAT('SPEND|', cud_pool_name(spend_cud_model)) AS usage_key, 1.0 AS live_factor
+    SELECT sku_id, region, cud_pool_name(spend_cud_model) AS name, 1.0 AS live_factor
     FROM billing_hourly WHERE spend_cud_model IS NOT NULL
     GROUP BY 1, 2, 3
     UNION ALL
-    SELECT sku_id, region, CONCAT('SPEND|', cud_pool_name(legacy_credit_name)) AS usage_key,
+    SELECT sku_id, region, cud_pool_name(legacy_credit_name) AS name,
            IFNULL(SAFE_DIVIDE(SUM(legacy_spend_fee_credits), SUM(legacy_spend_credits)), 1 - v_legacy_discount_1y)
     FROM billing_hourly WHERE legacy_spend_credits != 0
     GROUP BY 1, 2, 3
   ),
   single AS (
-    SELECT (SELECT COUNT(*) FROM pools) = 1 AND (SELECT COUNT(DISTINCT usage_key) FROM usage_side) = 1 AS is_single
+    SELECT (SELECT COUNT(*) FROM pools) = 1 AND (SELECT COUNT(DISTINCT name) FROM usage_side) = 1 AS is_single
+  ),
+  matches AS (
+    SELECT p.pool_key, p.offset_weight, p.fee_weight, u.sku_id, u.region, u.name, u.live_factor,
+           CASE WHEN p.name = u.name AND p.fee_region = u.region THEN 'NAME_REGION'
+                WHEN p.name = u.name AND p.fee_region IS NULL THEN 'NAME'
+                ELSE 'SINGLE_POOL' END AS match
+    FROM pools AS p
+    CROSS JOIN single
+    JOIN usage_side AS u
+      ON (p.name = u.name AND (p.fee_region IS NULL OR p.fee_region = u.region))
+      OR single.is_single
+  ),
+  kept AS (
+    -- Usage goes to the most specific pools that match it: the regional pools of its name and region when
+    -- there are any (they win over a pool of the same name without a region), otherwise the others
+    SELECT * FROM matches
+    WHERE TRUE
+    QUALIFY CASE match WHEN 'NAME_REGION' THEN 1 WHEN 'NAME' THEN 2 ELSE 3 END
+            = MIN(CASE match WHEN 'NAME_REGION' THEN 1 WHEN 'NAME' THEN 2 ELSE 3 END)
+                OVER (PARTITION BY sku_id, region, name)
+  ),
+  shared AS (
+    -- Pools that cover the same usage (1-year and 3-year commitments) share it in proportion to the fee
+    -- utilization offsets each absorbed over the lookback, or to their fees when none has offsets yet
+    SELECT *,
+           IF(SUM(offset_weight) OVER g > 0, SAFE_DIVIDE(offset_weight, SUM(offset_weight) OVER g),
+              IFNULL(SAFE_DIVIDE(fee_weight, SUM(fee_weight) OVER g), 1 / COUNT(*) OVER g)) AS pool_share
+    FROM kept
+    WINDOW g AS (PARTITION BY sku_id, region, name)
   )
-  SELECT p.pool_key, u.sku_id, u.region, ANY_VALUE(u.live_factor) AS live_factor,
-         IF(u.usage_key = p.pool_key, 'NAME', 'SINGLE_POOL') AS match, v_now AS refreshed_at
-  FROM pools AS p
-  CROSS JOIN single
-  JOIN usage_side AS u ON u.usage_key = p.pool_key OR single.is_single
-  GROUP BY p.pool_key, u.sku_id, u.region, match;
+  SELECT pool_key, sku_id, region, ANY_VALUE(live_factor * pool_share) AS live_factor,
+         ANY_VALUE(pool_share) AS pool_share, match, v_now AS refreshed_at
+  FROM shared
+  GROUP BY pool_key, sku_id, region, match;
 
   -- Commitment utilization per matured hour x pool (last 3 days), for rule UNUSED_COMMITMENT.
   --   committed  resource: committed vCPUs / GiB; spend: commitment fee $/h
@@ -255,7 +316,8 @@ BEGIN
     GROUP BY 1, 2, 3, 4
   ),
   spend_fee AS (
-    SELECT usage_hour, CONCAT('SPEND|', cud_pool_name(sku_description)) AS pool_key,
+    SELECT usage_hour, cud_pool_key(sku_description) AS pool_key,
+           ANY_VALUE(cud_region(sku_description)) AS fee_region,
            STRING_AGG(DISTINCT sku_description, ' + ' ORDER BY sku_description) AS label,
            SUM(gross_cost) AS committed_cost, -SUM(fee_offset_credits) AS offset_used,
            LOGICAL_AND(REGEXP_CONTAINS(sku_description, r'(?i)dollar[ -]based')) AND SUM(fee_offset_credits) = 0 AS is_legacy
@@ -280,7 +342,7 @@ BEGIN
   WHERE f.committed > 0
   UNION ALL
   SELECT f.usage_hour, 'SPEND', IF(f.is_legacy, 'SPEND_LEGACY', 'SPEND_NEW'), f.pool_key, f.label,
-         CAST(NULL AS STRING), CAST(NULL AS STRING), 'global', '$/h',
+         CAST(NULL AS STRING), CAST(NULL AS STRING), IFNULL(f.fee_region, 'global'), '$/h',
          f.committed_cost, f.committed_cost,
          LEAST(f.committed_cost, GREATEST(IF(f.is_legacy, IFNULL(u.legacy_used, 0), f.offset_used), IFNULL(u.eligible, 0))),
          IFNULL(u.eligible, 0),

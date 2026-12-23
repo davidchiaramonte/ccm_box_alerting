@@ -19,7 +19,7 @@
 
 Details are in the header of `terraform/sql/anomaly_detection/bqvw_cud_utilization_daily.sql`.
 
-**Real-time rule.** It matches spend-based pools by name (R9). Confirm the customer's fee SKU names first.
+**Real-time rule.** It matches spend-based pools by name (R9), per region for regional commitments such as Cloud Run and Cloud SQL. Each commitment term is its own pool; usage that several commitments could cover is split between them by the offsets each absorbed. Run the calibration query Q9 on a new customer's export to confirm every fee matches.
 
 ## Real-time cost and alerts
 
