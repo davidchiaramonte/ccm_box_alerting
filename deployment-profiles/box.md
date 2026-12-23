@@ -1,0 +1,46 @@
+# Deployment profile: Box
+
+> [!IMPORTANT]
+> Box-specific. This file lives only in the Box fork (`ccm_box_alerting`) and must not go into any open-source copy of the toolkit. Values here are proposals: confirm each one with the user before using it, and never treat this file as approval to act.
+
+**Start from:** `terraform/environments/prod.tfvars`. It already holds Box's values, with `TODO Box` markers on what's still open. It's tracked, so edit it in place and use `prod` as the file stem for the skills' files (`prod.summary.md`, `prod.tfplan`). `nonprod.tfvars` is the same for a Box non-production deployment.
+
+**Environment:** `pd`.
+
+**Prerequisite:** the CCM toolkit from `ccm_box`, deployed in the same project with `instance_id = ""` (dataset `ccm_toolkit`).
+
+## Known values
+
+| Setting | Box value | Notes |
+| :--- | :--- | :--- |
+| `environment` / `instance_id` | `pd` / `""` | Must match `ccm_box` |
+| Billing export | `box-prod-pcloud-dwh-global.gcp_billing.gcp_billing_export_v1_00CAC5_15E646_D9FCCE` (standard) | The same as `ccm_box`. The detailed export in the same dataset (`raw_billing_detailed_table_name = gcp_billing_export_resource_v1_00CAC5_15E646_D9FCCE` in `prod.tfvars`) feeds utilization cost; confirm it with preflight |
+| `deletion_protection` | `true` | |
+| Daily trigger | `daily_alert_schedule = null` | The CCM pipeline calls `anomaly_detection.sp_run_daily_alerting` (tracker B8). `ccm_box`'s `box-prod.tfvars.template` already lists it in `post_pipeline_procedures` |
+| Channels | `prod.tfvars`: `daily_alert_channels = ["email", "slack_dm", "slack_channel"]`, `realtime_alert_channels = ["slack_dm", "slack_channel"]` | Box asked for one FinOps channel with the project owner named in each alert (Q5); owner emails match Slack (calibration workbook). Confirm which channels to keep: `email` needs a real `smtp_user` and an SMTP password |
+| Gemini | `gemini_thinking_budget = 128`; `enable_recommendations_in_alerts = false` | Turn the latter on once B2 (Recommender export) is done, if wanted |
+| Real-time hours | `realtime_matured_hours = 24`, `realtime_settled_hours = 36` | Measured from Box's export (calibration, 2026-12-16): about 97.6% of gross visible at 24 h, net 99.7% at 36 h |
+| Utilization | `enable_utilization = true`; all nine services; `utilization_include_recommendations = true` | Box's Tableau "Bigtable utilization + recommended nodes" view, extended to all services. Recommender rows need `ccm_box`'s `enable_recommendations` (B2) |
+| SMTP / cc | `smtp_user`, `cc_emails` are placeholders (`yourdomain.com`) | Box sets them if email is used |
+
+## Open items (ask; don't guess)
+
+| Item | What's needed | Tracker |
+| :--- | :--- | :--- |
+| Target project | `project_id`: the same Box project as `ccm_box` (a placeholder in `prod.tfvars`, which Terraform rejects) | — |
+| Metrics-scope project | `utilization_metrics_projects` and `realtime_metrics_projects`: a metrics-scope project covering every project with these services, with Monitoring Viewer for `gsvc-ccm-rt-collector-pd` | Q4 |
+| IAM grants | Monitoring Viewer (above), and BigQuery Data Viewer on `box-prod-pcloud-dwh-global.gcp_billing` for `gsvc-ccm-scheduler-pd` (and for `gsvc-ccm-cloudrun-pd` if daily CUD alerts are on). If the deployer can't make these: `manage_external_iam = false` and a Box admin grants them | U3 |
+| Tableau access | BigQuery Data Viewer on `utilization` for Tableau's service account, plus read access to `anomaly_detection.project_owner_mapping` | U3 |
+| Recommender export | Set up in `ccm_box` (`enable_recommendations`); needed for Recommender rows and Recommender-aware prompts | B2 |
+| Slack app and secrets | One app (bot scopes `chat:write`, `im:write`, `users:read`, `users:read.email`), webhooks for the FinOps channel(s). Box adds `ccm-slack-bot-token-pd`, `ccm-daily-slack-webhook-pd`, `ccm-rt-slack-webhook-pd` | B9 |
+| Owner mapping source | Where Box's project → owner email list comes from, to load `project_owner_mapping` | — |
+| Real-time modules | Whether to turn on `enable_realtime_cost` / `enable_realtime_alerts` (off in `prod.tfvars`) | B6 |
+| CUD alerts | Daily settled and/or real-time `UNUSED_COMMITMENT`. Run query Q9 (spend-based CUD fee SKU names) before turning on the real-time rule | B11, Q9 |
+| Utilization acceptance | After deploy, run `utilization/acceptance_compare_bigtable.sql` against Box's Bigtable table | U2 |
+
+## Decisions and reasons
+
+- **Daily alerts through the CCM hook.** Alerts go out as soon as fresh data lands, never before the pipeline finishes.
+- **Real-time hours 24 and 36.** Measured on Box's own export, instead of the defaults (12 and 48).
+- **All nine utilization services.** Capture everything and filter in Tableau. Box's top spend is Bigtable, Pub/Sub, Compute Engine and GKE, Dataflow, Spanner, networking and logging.
+- **One FinOps channel.** Owners are named in each alert; owner DMs are optional.

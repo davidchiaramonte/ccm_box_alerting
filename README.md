@@ -1,5 +1,7 @@
 # CCM Toolkit Alerting - Decoupled Deployment Guide
 
+> **Deploying with an AI coding agent** (Claude Code, Antigravity, Gemini CLI, Codex, Cursor)? Point it at [`AGENTS.md`](AGENTS.md). The skills in `.agents/skills/` run read-only preflight checks, write a deployment summary and show the Terraform plan, and stop for your approval before changing anything.
+
 This guide provides a comprehensive walkthrough for deploying the **CCM Anomaly Detection & Alerting pipeline** in your private GCP environment.
 
 This repository (`ccm-toolkit-alert`) manages the alerting application, Cloud Run compute engine, Pub/Sub queues, and the alerting BigQuery logic. It is designed as a **decoupled child module** that mounts cleanly on top of the [GCP Cloud Cost Management Toolkit (OSS)](https://github.com/GoogleCloudPlatform/cloud-cost-management-toolkit) core data pipeline.
@@ -11,6 +13,30 @@ This repository (`ccm-toolkit-alert`) manages the alerting application, Cloud Ru
 To support flexible enterprise deployments and avoid complex state conflicts, the pipeline is split into two independent modules:
 1. **[CCM Core Dataform Pipeline (OSS)](https://github.com/GoogleCloudPlatform/cloud-cost-management-toolkit)**: Provisions the BigQuery billing dataset, GCP Dataform repository, and service accounts. (Must be deployed first!)
 2. **CCM Anomaly Alerting App (This Repo)**: Provisions the Cloud Run alerting app, Pub/Sub, and Anomaly Detection BigQuery views. It mounts on top of the OSS dataset statically using variables.
+
+## Deploy
+
+Deploy the CCM toolkit first, **in the same project**, and run its pipeline once. Then:
+
+1. **Configure.** Copy the generic template `terraform/environments/alert-test.tfvars` to `terraform/environments/<env>.tfvars` and set at least `project_id`, `environment`, `instance_id` (the CCM toolkit's; required, `""` when blank), `location`, `time_zone` and the billing export (`raw_billing_project_id`, `raw_billing_dataset_name`, `raw_billing_table_name`). `prod.tfvars` and `nonprod.tfvars` are this fork's own deployments. New `*.tfvars` files are git-ignored. Choose the alert channels and optional modules described below. Terraform rejects values left over from templates.
+2. **Check (read-only, optional):** `python3 .agents/skills/ccm-alerting-deploy/scripts/preflight.py --var-file terraform/environments/<env>.tfvars`
+3. **Plan and apply:**
+   ```bash
+   cd terraform
+   terraform init
+   terraform plan -var-file=environments/<env>.tfvars -out=<env>.tfplan
+   terraform apply <env>.tfplan
+   ```
+   The first apply builds two container images with Cloud Build and can take 15-20 minutes. Cloud Build runs as the default compute service account, which exists only once the Compute Engine API is on. If you can't grant roles on the billing export dataset or the metrics projects, set `manage_external_iam = false` and have an administrator grant them (listed in `.agents/skills/ccm-alerting-deploy/references/iam-and-apis.md`).
+4. **After apply:** add the channel secret values (see "Alert channels"), load the project owners into `anomaly_detection.project_owner_mapping`, and wire the daily trigger (see "Daily alert timing").
+5. **Model training:** the first apply trains the ARIMA model once (the forecast views need it), and a scheduled query retrains it monthly. To retrain sooner: BigQuery → Scheduled queries → "CCM Core - ARIMA Model Monthly Training" → Run transfer now.
+6. **Verify:** `python3 .agents/skills/ccm-alerting-verify/scripts/verify.py --var-file terraform/environments/<env>.tfvars`
+
+**Upgrading a deployment from before 2026-12-23:** the billing dataset grants now use dataset access entries, which keep authorized views. The provider can't import those entries and won't create one that already exists, so swap them in three steps:
+1. `terraform state rm 'google_bigquery_dataset_iam_member.rt_scheduler_billing_reader[0]' 'google_bigquery_dataset_iam_member.cloudrun_billing_reader[0]'` (only the ones in your state), so Terraform doesn't touch the old grants.
+2. Plan: it should only add the two `google_bigquery_dataset_access` entries (and the items below).
+3. Right before applying, remove the old grants with BigQuery DCL, which leaves authorized views alone: ``REVOKE `roles/bigquery.dataViewer` ON SCHEMA `<billing project>.<billing dataset>` FROM "serviceAccount:gsvc-ccm-scheduler-<env>@<project>.iam.gserviceaccount.com", "serviceAccount:gsvc-ccm-cloudrun-<env>@<project>.iam.gserviceaccount.com"``. Then apply at once: the two service accounts lose read access only for the seconds in between (8 seconds in our test).
+If you apply without step 3, the apply stops with `Unable to create DatasetAccess, existing object already found`, and nothing changes: run the `REVOKE` and apply again. The two forecast views move out of the BigQuery module (`moved` blocks, no change), and the apply retrains the model once. `instance_id` is now required (it defaulted to blank): add `instance_id = ""` if your tfvars doesn't set it. The ARIMA training and the fixed-schedule daily trigger now run in `location` (they always used the provider default, US). US deployments see no change; elsewhere the plan replaces those two scheduled queries, which fixes them.
 
 ## Gemini Alert Explanations
 
@@ -67,7 +93,7 @@ Never commit these values. Without a version, alerts are still recorded with `NO
 
 The daily anomaly alert must run **after** the CCM pipeline has refreshed `project_daily_spend`. There are two ways:
 
-- **Box setup (default in `prod.tfvars` / `nonprod.tfvars`): triggered by the CCM pipeline.** Terraform creates the procedure `anomaly_detection.sp_run_daily_alerting()` (the same SQL as the daily scheduled query). In the CCM tfvars, set `post_pipeline_procedures = ["<project>.anomaly_detection.sp_run_daily_alerting"]`; here, `daily_alert_schedule = null`. Alerts then go out as soon as each pipeline run finishes, whatever triggered it (Dataform schedule, CI/CD, Data Transfer Service). The outcome is logged on the CCM run's `process_msg` in `billing_process` (`sp_run_daily_alerting: OK` or `FAILED (<error>)`); a failed alert run never fails the CCM run, so check `process_msg` (or alert on `FAILED`) to catch it. Terraform grants the CCM Dataform service account read access to `anomaly_detection` and use of the remote-function connection.
+- **Recommended: triggered by the CCM pipeline.** Terraform creates the procedure `anomaly_detection.sp_run_daily_alerting()` (the same SQL as the daily scheduled query). In the CCM tfvars, set `post_pipeline_procedures = ["<project>.anomaly_detection.sp_run_daily_alerting"]`; here, `daily_alert_schedule = null`. Alerts then go out as soon as each pipeline run finishes, whatever triggered it (Dataform schedule, CI/CD, Data Transfer Service). The outcome is logged on the CCM run's `process_msg` in `billing_process` (`sp_run_daily_alerting: OK` or `FAILED (<error>)`); a failed alert run never fails the CCM run, so check `process_msg` (or alert on `FAILED`) to catch it. Terraform grants the CCM Dataform service account read access to `anomaly_detection` and use of the remote-function connection.
 - **Fallback (only if the CCM pipeline can't call it): fixed schedule.** `daily_alert_schedule` (default `every day 12:00`, UTC; BigQuery Data Transfer schedules don't follow daylight saving) runs the alert at a fixed time. With the CCM default of 03:00 local (10:00-11:00 UTC for Pacific time), 12:00 UTC leaves a 1-2 hour buffer. The previous default was 04:00 UTC, which only worked with an evening pipeline schedule.
 
 ## Optional: CUD under-utilization alerts (FinOps channel only)

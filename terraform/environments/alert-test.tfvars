@@ -2,10 +2,10 @@
 # EXAMPLE ENVIRONMENT VARS (template) - copy and fill in your values
 ###################################################################
 
-project_id             = "<your-alerting-project-id>"
+project_id             = "<your-alerting-project-id>" # the CCM toolkit's project
 environment            = "at"
+instance_id            = ""    # required: the CCM toolkit's instance_id (blank for one billing export)
 deletion_protection    = false # false = allows terraform destroy (development)
-enable_dataform_repo   = true  # true = bootstrap the Dataform repository from Terraform
 
 # Email routing
 cc_emails              = "<finops-alerts-group@your-domain.com>" # Distribution list CC'd on all alerts
@@ -15,17 +15,6 @@ smtp_user              = "<alerts-sender@your-domain.com>"       # Dedicated ale
 raw_billing_project_id   = "<billing-export-project-id>"
 raw_billing_dataset_name = "<billing_export_dataset>"
 raw_billing_table_name   = "gcp_billing_export_v1_XXXXXX_XXXXXX_XXXXXX"
-
-# ============================================================================
-# Dataform Git remote (SSH)
-# ============================================================================
-dataform_git_remote_url      = "git@github.com:<org>/<ccm-dataform-repo>.git"
-dataform_git_default_branch  = "main"
-
-# github.com public host key (used for strict host verification)
-dataform_git_host_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
-
-dataform_workspace_name      = "ccm-toolkit-alert"
 
 # Gemini / recommendations
 gemini_thinking_budget           = 128   # Caps Gemini 3.x thinking tokens so alert text is not truncated (-1 = dynamic)

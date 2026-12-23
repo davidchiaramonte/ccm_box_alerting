@@ -116,6 +116,12 @@ resource "google_cloud_run_v2_service" "anomaly_alert" {
 
   deletion_protection = false # Allow clean terraform destroy in dev
 
+  lifecycle {
+    # The API fills in a service-level scaling block (zero minimum and manual instances) that this
+    # configuration doesn't set; without this, every plan shows the service as changed.
+    ignore_changes = [scaling]
+  }
+
   depends_on = [
     null_resource.cloud_build_image
   ]

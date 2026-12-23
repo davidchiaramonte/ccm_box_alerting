@@ -3,8 +3,9 @@
 ###################################
 
 environment            = "pd"  # pd for Production
+project_id             = "your-production-project-id" # TODO Box: the project that hosts the CCM toolkit (same project; Terraform rejects this placeholder)
+instance_id            = ""    # Same as the CCM toolkit (box-prod.tfvars.template: blank)
 deletion_protection    = true  # CRITICAL: Always enabled in Prod to prevent accidental BigQuery data loss
-enable_dataform_repo   = true  # Provisions the production Dataform environment
 
 # Core email routing configurations for Production
 cc_emails              = "finops-production-alerts@yourdomain.com"  # Production Distribution List Group
@@ -15,16 +16,7 @@ smtp_user              = "noreply-finops@yourdomain.com"            # Dedicated 
 raw_billing_project_id = "box-prod-pcloud-dwh-global"
 raw_billing_dataset_name = "gcp_billing"
 raw_billing_table_name   = "gcp_billing_export_v1_00CAC5_15E646_D9FCCE" # Box standard export (calibration workbook 2026-12-16): fewer bytes than the detailed export, same CUD fields
-
-# ============================================================================
-# [PLAN B]: PRODUCTION GIT REMOTE MIRROR CONFIGURATIONS (SSH)
-# ============================================================================
-# The production repo should point to your main/production branch mirror
-dataform_git_remote_url      = "git@github.com:your-org/ccm-toolkit.git"
-dataform_git_default_branch  = "main"
-
-# Public host key of your Git provider (e.g., github.com)
-dataform_git_host_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+manage_external_iam    = true # TODO Box: false if the deployer can't change IAM on box-prod-pcloud-dwh-global (dataset gcp_billing) and the metrics-scope project; a Box admin then makes the grants in the architecture guide (Part VII, Permissions)
 
 # Gemini / recommendations
 gemini_thinking_budget   = 128   # Caps Gemini 3.x thinking tokens so alert text is not truncated (-1 = dynamic)

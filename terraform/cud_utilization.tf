@@ -111,7 +111,7 @@ resource "google_bigquery_routine" "sp_cud_utilization_digest" {
   return_type = jsonencode({ "typeKind" : "JSON" })
   remote_function_options {
     endpoint             = google_cloud_run_v2_service.anomaly_alert.uri
-    connection           = google_bigquery_connection.bigquery_cloudrun_connection.id
+    connection           = local.bq_connection_path
     user_defined_context = { "mode" : "cud_digest" }
   }
   depends_on = [
@@ -124,12 +124,13 @@ resource "google_bigquery_routine" "sp_cud_utilization_digest" {
 
 # The Cloud Run service account runs sp_cud_utilization_alerts, which reads the raw billing export (often in
 # another project). Project-level dataEditor (iam.tf) covers the anomaly_detection tables.
-resource "google_bigquery_dataset_iam_member" "cloudrun_billing_reader" {
-  count      = local.cud_daily_enabled
-  project    = var.raw_billing_project_id
-  dataset_id = var.raw_billing_dataset_name
-  role       = "roles/bigquery.dataViewer"
-  member     = google_service_account.cloudrun.member
+# Dataset access entry, not an IAM member: keeps authorized views on the shared billing dataset (see realtime_cost.tf).
+resource "google_bigquery_dataset_access" "cloudrun_billing_reader" {
+  count         = var.manage_external_iam ? local.cud_daily_enabled : 0
+  project       = var.raw_billing_project_id
+  dataset_id    = var.raw_billing_dataset_name
+  role          = "READER"
+  user_by_email = google_service_account.cloudrun.email
 }
 
 resource "google_secret_manager_secret_iam_member" "cloudrun_cud_webhook" {

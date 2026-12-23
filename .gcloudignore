@@ -1,0 +1,6 @@
+# Cloud Build upload for the alert service image. terraform/artifact_registry.tf runs `gcloud builds submit` from
+# the repository root, and the Dockerfile only needs app/. Everything else (Terraform state, tfvars, deployment
+# summaries, docs, skills) stays on your machine. Check with: gcloud meta list-files-for-upload .
+/*
+!/Dockerfile
+!/app/

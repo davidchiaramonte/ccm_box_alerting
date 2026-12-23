@@ -291,8 +291,8 @@ resource "google_service_account" "rt_collector" {
 # Monitoring Viewer on every project (or metrics-scope project) the collector reads.
 # [REVIEW] Granting on other projects needs IAM admin there; grant manually if this fails.
 resource "google_project_iam_member" "rt_collector_monitoring" {
-  for_each = toset(distinct(concat(var.enable_realtime_cost ? local.rt_metrics_projects : [],
-                                    var.enable_utilization ? local.util_metrics_projects : [])))
+  for_each = var.manage_external_iam ? toset(distinct(concat(var.enable_realtime_cost ? local.rt_metrics_projects : [],
+                                    var.enable_utilization ? local.util_metrics_projects : []))) : toset([])
   project  = each.value
   role     = "roles/monitoring.viewer"
   member   = google_service_account.rt_collector[0].member
@@ -315,12 +315,15 @@ resource "google_bigquery_dataset_iam_member" "rt_collector_editor" {
 
 # The hourly reference refresh and the utilization daily refresh (run as the scheduler SA) read the raw
 # billing exports (standard and detailed, same dataset).
-resource "google_bigquery_dataset_iam_member" "rt_scheduler_billing_reader" {
-  count      = local.rt_enabled == 1 || local.util_enabled == 1 ? 1 : 0
-  project    = var.raw_billing_project_id
-  dataset_id = var.raw_billing_dataset_name
-  role       = "roles/bigquery.dataViewer"
-  member     = google_service_account.scheduler.member
+# A dataset access entry (not google_bigquery_dataset_iam_member): the IAM-member resources rewrite the
+# dataset's access list and can drop authorized views, routines and datasets on a shared billing dataset.
+# READER is the dataset-level form of roles/bigquery.dataViewer (the API stores it that way).
+resource "google_bigquery_dataset_access" "rt_scheduler_billing_reader" {
+  count         = var.manage_external_iam && (local.rt_enabled == 1 || local.util_enabled == 1) ? 1 : 0
+  project       = var.raw_billing_project_id
+  dataset_id    = var.raw_billing_dataset_name
+  role          = "READER"
+  user_by_email = google_service_account.scheduler.email
 }
 
 resource "null_resource" "rt_collector_image" {
@@ -331,9 +334,15 @@ resource "null_resource" "rt_collector_image" {
     image          = local.rt_image
   }
   provisioner "local-exec" {
-    command = "/usr/bin/gcloud builds submit --project=${local.project_id} --tag=${local.rt_image} ${path.module}/../realtime_cost/collector"
+    command = "gcloud builds submit --project=${local.project_id} --tag=${local.rt_image} ${path.module}/../realtime_cost/collector"
   }
-  depends_on = [google_artifact_registry_repository.ccm_repo, google_artifact_registry_repository_iam_member.compute_sa_writer]
+  # Runs after the alert service image: on a project's first build, gcloud creates the <project>_cloudbuild
+  # staging bucket, and two builds starting together race to create it (one fails with "bucket ... not found").
+  depends_on = [
+    google_artifact_registry_repository.ccm_repo,
+    google_artifact_registry_repository_iam_member.compute_sa_writer,
+    null_resource.cloud_build_image,
+  ]
 }
 
 resource "google_cloud_run_v2_job" "rt_collector" {

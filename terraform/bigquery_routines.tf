@@ -83,7 +83,7 @@ resource "google_bigquery_routine" "sp_anomaly_alert_function" {
   # Remote options linking to our unblocked GCP resources
   remote_function_options {
     endpoint   = google_cloud_run_v2_service.anomaly_alert.uri
-    connection = google_bigquery_connection.bigquery_cloudrun_connection.id # Full connection ID path
+    connection = local.bq_connection_path # Full connection path (lowercase location, as BigQuery stores it)
   }
 
   depends_on = [
@@ -210,7 +210,7 @@ resource "google_bigquery_routine" "sp_anomaly_alert_digest" {
 
   remote_function_options {
     endpoint             = google_cloud_run_v2_service.anomaly_alert.uri
-    connection           = google_bigquery_connection.bigquery_cloudrun_connection.id
+    connection           = local.bq_connection_path
     user_defined_context = { "mode" : "slack_digest" }
   }
 

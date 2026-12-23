@@ -3,26 +3,41 @@
 ################################
 
 variable "project_id" {
-  description = "The target GCP Project ID where resources are provisioned"
+  description = "The target GCP Project ID where resources are provisioned. Must be the project where the CCM toolkit's dataset (ccm_toolkit[_<instance_id>]) lives."
   type        = string
-  default     = "ccm-toolkit" # Generic project target name identifier
+  validation {
+    condition     = can(regex("^([a-z0-9.-]+:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.project_id)) && !can(regex("(?i:^your[-_]|change[-_]?me)|TODO|<|>", var.project_id))
+    error_message = "project_id must be a real project ID (6-30 lowercase letters, digits or hyphens); it looks like a placeholder or is malformed."
+  }
 }
 
 variable "environment" {
   description = "The environment suffix (e.g., np for non-prod, pd for prod)"
   type        = string
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9]{0,7}$", var.environment))
+    error_message = "environment must be 1-8 lowercase letters or digits, starting with a letter (for example np or pd); it is part of service account names, which are limited to 30 characters."
+  }
 }
 
 variable "region" {
   description = "The primary region for compute and regional resources (Compute, Pub/Sub, Artifacts)"
   type        = string
   default     = "us-central1"
+  validation {
+    condition     = can(regex("^[a-z]+-[a-z]+[0-9]+$", var.region))
+    error_message = "region must be a Google Cloud region such as us-central1."
+  }
 }
 
 variable "location" {
-  description = "The location for multi-regional resources (BigQuery datasets, GCS buckets)"
+  description = "The location for multi-regional resources (BigQuery datasets, GCS buckets). Must match the CCM toolkit's dataset and the billing export."
   type        = string
   default     = "US"
+  validation {
+    condition     = can(regex("^(US|EU|[a-z]+-[a-z]+[0-9]+)$", var.location))
+    error_message = "location must be US, EU or a region such as us-central1."
+  }
 }
 
 variable "deletion_protection" {
@@ -32,7 +47,7 @@ variable "deletion_protection" {
 }
 
 variable "enable_dataform_repo" {
-  description = "Conditional flag to enable/disable the creation of the GCP Dataform Repository. NOTE: Defaults to true in nonprod.tfvars. Our module supports local-only repos (no git remote URL required), but blank project first-applies require a targeted bootstrap apply loop due to BigQuery source table validation dependencies (see User Guide section 5)."
+  description = "Unused: the CCM toolkit repository provisions Dataform. Kept so older tfvars files still load."
   type        = bool
   default     = false
 }
@@ -105,15 +120,22 @@ variable "cc_emails" {
 }
 
 variable "time_zone" {
-  description = "The time zone for setting Dataform release and workflow cron schedules"
+  description = "Time zone (IANA name) for local usage dates in the CUD utilization and utilization views. Use the same value as the CCM toolkit's time_zone."
   type        = string
   default     = "America/Los_Angeles"
+  validation {
+    condition     = can(regex("^(UTC|[A-Za-z]+(/[A-Za-z0-9_+-]+)+)$", var.time_zone))
+    error_message = "time_zone must be an IANA time zone name such as America/Los_Angeles, or UTC."
+  }
 }
 
 variable "raw_billing_project_id" {
   description = "The external GCP Project ID where the raw billing export table is hosted"
   type        = string
-  default     = "change-me-external-billing-project" # Abstracted generic placeholder
+  validation {
+    condition     = can(regex("^([a-z0-9.-]+:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.raw_billing_project_id)) && !can(regex("(?i:^your[-_]|change[-_]?me)|TODO|<|>", var.raw_billing_project_id))
+    error_message = "raw_billing_project_id must be a real project ID; it looks like a placeholder or is malformed."
+  }
 }
 
 variable "raw_billing_dataset_name" {
@@ -124,6 +146,16 @@ variable "raw_billing_dataset_name" {
 variable "raw_billing_table_name" {
   description = "The external BigQuery table name containing raw billing exports"
   type        = string
+  validation {
+    condition     = length(var.raw_billing_table_name) > 0 && !can(regex("(?i:^your[-_]|change[-_]?me)|TODO|XXXXXX|YYYYYY|<|>", var.raw_billing_table_name))
+    error_message = "raw_billing_table_name must be the real export table name; it looks like a placeholder."
+  }
+}
+
+variable "manage_external_iam" {
+  description = "Grant the roles this toolkit needs outside project_id: BigQuery Data Viewer on the billing export dataset (scheduler service account with real-time cost or utilization; Cloud Run service account with daily CUD alerts) and Monitoring Viewer on the metrics projects (collector service account). Set to false when an administrator grants them instead."
+  type        = bool
+  default     = true
 }
 
 #############################################
@@ -178,25 +210,25 @@ variable "smtp_user" {
 #############################################
 
 variable "dataform_git_remote_url" {
-  description = "The Git remote repository URL (e.g., git@github.com:user/repo.git). Required when enable_dataform_repo is true."
+  description = "Unused (see enable_dataform_repo). Kept so older tfvars files still load."
   type        = string
-  default     = "" 
+  default     = ""
 }
 
 variable "dataform_git_default_branch" {
-  description = "The target branch for the Git remote repository mirror"
+  description = "Unused (see enable_dataform_repo). Kept so older tfvars files still load."
   type        = string
   default     = "main"
 }
 
 variable "dataform_git_host_public_key" {
-  description = "Optional: The public SSH host key string for your Git provider to prevent man-in-the-middle attacks."
+  description = "Unused (see enable_dataform_repo). Kept so older tfvars files still load."
   type        = string
   default     = ""
 }
 
 variable "dataform_workspace_name" {
-  description = "The developer workspace branch name to provision natively in the Dataform repository"
+  description = "Unused (see enable_dataform_repo). Kept so older tfvars files still load."
   type        = string
   default     = "ccm-toolkit-oss-for-alert"
 }
@@ -206,23 +238,26 @@ variable "dataform_workspace_name" {
 ################################
 
 variable "GIT_DATAFORM_SSH_PRIVATE_KEY" {
-  description = "Optional: Github/Git private SSH key for Dataform remote repository (Sensitive)"
+  description = "Unused (see enable_dataform_repo). Kept so older tfvars files still load; leave unset."
   type        = string
   default     = ""
   sensitive   = true
 }
 
 variable "REPO_PUBLIC_SSH_KEY" {
-  description = "Optional: Public SSH Key associated with the Git remote repository (Sensitive)"
+  description = "Unused (see enable_dataform_repo). Kept so older tfvars files still load; leave unset."
   type        = string
   default     = ""
   sensitive   = true
 }
 
 variable "instance_id" {
-  description = "The instance ID suffix for the Dataform service account and dataset (must match the Dataform deployment)"
+  description = "Required. The CCM toolkit deployment's instance_id: the dataset ccm_toolkit[_<instance_id>] must exist in project_id. Use \"\" when the CCM toolkit has a blank instance_id (one billing export)."
   type        = string
-  default     = ""
+  validation {
+    condition     = can(regex("^[a-z0-9_]{0,12}$", var.instance_id))
+    error_message = "instance_id must be at most 12 lowercase letters, digits or underscores (blank is allowed), as in the CCM toolkit."
+  }
 }
 
 #############################################
@@ -251,6 +286,10 @@ variable "realtime_collector_schedule" {
   description = "Cron schedule (UTC) for the real-time collector"
   type        = string
   default     = "*/5 * * * *"
+  validation {
+    condition     = can(regex("^\\S+( \\S+){4}$", var.realtime_collector_schedule))
+    error_message = "realtime_collector_schedule must be a 5-field cron expression such as \"*/5 * * * *\"."
+  }
 }
 
 variable "realtime_collector_image_name" {
@@ -266,7 +305,7 @@ variable "realtime_sample_ttl_days" {
 }
 
 variable "realtime_matured_hours" {
-  description = "Real-time path: billing hours at least this old count as complete (prices, run rates, alert baselines, CUD utilization). Set to the age at which ~97% of gross cost is in your export (Cost Nowcast file 00 / calibration P0-2: maturing_after_hours)."
+  description = "Real-time path: billing hours at least this old count as complete (prices, run rates, alert baselines, CUD utilization). Set to the age at which ~97% of gross cost is in your export (measure with the CCM toolkit repository's SQL Queries/Example - Cost Nowcast/00 - Measure export latency and settlement (run first).sql: maturing_after_hours)."
   type        = number
   default     = 12
   validation {
@@ -276,7 +315,7 @@ variable "realtime_matured_hours" {
 }
 
 variable "realtime_settled_hours" {
-  description = "Real-time path: billing hours at least this old have final credits (credit and net ratios, hourly ARIMA training). Set to the age at which net cost is ~99.5% final, and no lower than when resource-CUD credits are ~99% visible (calibration P0-2 / P0-3: settled_after_hours)."
+  description = "Real-time path: billing hours at least this old have final credits (credit and net ratios, hourly ARIMA training). Set to the age at which net cost is ~99.5% final, and no lower than when resource-CUD credits are ~99% visible (same Cost Nowcast query: settled_after_hours)."
   type        = number
   default     = 48
   validation {
@@ -349,6 +388,10 @@ variable "utilization_collector_schedule" {
   description = "Cron (UTC) for the utilization collector. Hourly, a few minutes after the hour so the previous hour is complete."
   type        = string
   default     = "20 * * * *"
+  validation {
+    condition     = can(regex("^\\S+( \\S+){4}$", var.utilization_collector_schedule))
+    error_message = "utilization_collector_schedule must be a 5-field cron expression such as \"20 * * * *\"."
+  }
 }
 
 variable "utilization_refresh_schedule" {

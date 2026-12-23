@@ -3,6 +3,8 @@
 ###########################
 
 terraform {
+  required_version = ">= 1.3.0"
+
   # Using local state on Cloudtop
   # backend "gcs" {
   #   bucket  = "ccm-toolkit-terraform-state"

@@ -8,3 +8,16 @@
 # Crash log files
 crash.log
 crash.*.log
+
+# Agent skills: local run artifacts (never commit)
+terraform/*.tfplan
+terraform/environments/*.preflight.json
+terraform/environments/*.verify.json
+__pycache__/
+
+# Deployment tfvars stay local unless committed on purpose (git add -f), for example when CI reads them.
+# The examples below are tracked.
+terraform/environments/*.tfvars
+!terraform/environments/alert-test.tfvars
+!terraform/environments/nonprod.tfvars
+!terraform/environments/prod.tfvars

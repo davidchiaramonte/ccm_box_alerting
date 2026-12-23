@@ -273,7 +273,7 @@ resource "google_bigquery_data_transfer_config" "util_daily_refresh" {
     google_bigquery_job.util_refresh_bootstrap,
     google_service_account_iam_member.bq_dts_agent_impersonation,
     google_project_iam_member.scheduler_roles,
-    google_bigquery_dataset_iam_member.rt_scheduler_billing_reader,
+    google_bigquery_dataset_access.rt_scheduler_billing_reader,
     time_sleep.wait_for_iam
   ]
 }

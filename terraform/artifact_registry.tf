@@ -51,7 +51,7 @@ resource "null_resource" "cloud_build_image" {
   provisioner "local-exec" {
     # Invokes serverless Google Cloud Build from your Cloudtop terminal context
     # Compiles from the root folder module parent, picking up the Dockerfile and app/ folder
-    command = "/usr/bin/gcloud builds submit --project=${local.project_id} --tag=${var.region}-docker.pkg.dev/${local.project_id}/${google_artifact_registry_repository.ccm_repo.repository_id}/${var.cloud_run_image_name}:${var.cloud_run_image_tag} ${path.module}/.."
+    command = "gcloud builds submit --project=${local.project_id} --tag=${var.region}-docker.pkg.dev/${local.project_id}/${google_artifact_registry_repository.ccm_repo.repository_id}/${var.cloud_run_image_name}:${var.cloud_run_image_tag} ${path.module}/.."
   }
 
   depends_on = [
