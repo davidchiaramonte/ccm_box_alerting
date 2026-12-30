@@ -310,12 +310,18 @@ class Gcp:
   def table(self, project_id, dataset_id, table_id):
     return self.get(f"https://bigquery.googleapis.com/bigquery/v2/projects/{project_id}/datasets/{dataset_id}/tables/{table_id}")
 
-  def query(self, job_project, sql, location=None, dry_run=False, timeout_ms=60000, max_rows=1000):
-    """Runs a read-only standard SQL query (or a dry run). Returns (rows, bytes_processed)."""
+  def query(self, job_project, sql, location=None, dry_run=False, timeout_ms=30000, max_rows=1000):
+    """Runs a read-only standard SQL query (or a dry run). Returns (rows, bytes_processed).
+
+    timeout_ms is BigQuery's wait per call. The HTTP timeout is two minutes longer, because planning a large
+    query (or a dry run) can take a while. Queries that run longer are polled.
+    """
     body = {"query": sql, "useLegacySql": False, "dryRun": dry_run, "timeoutMs": timeout_ms, "maxResults": max_rows}
     if location:
       body["location"] = location
-    data = self.post(f"https://bigquery.googleapis.com/bigquery/v2/projects/{job_project}/queries", body)
+    http_timeout = timeout_ms / 1000 + 120
+    data = self.call("POST", f"https://bigquery.googleapis.com/bigquery/v2/projects/{job_project}/queries", body=body,
+                     timeout=http_timeout)
     total = int(data.get("totalBytesProcessed", 0) or 0)
     if dry_run:
       return [], total
@@ -323,8 +329,8 @@ class Gcp:
       ref = data.get("jobReference", {})
       job_id, loc = ref.get("jobId"), ref.get("location", location)
       for _ in range(10):
-        data = self.get(f"https://bigquery.googleapis.com/bigquery/v2/projects/{job_project}/queries/{job_id}",
-                        {"timeoutMs": timeout_ms, "location": loc, "maxResults": max_rows})
+        data = self.call("GET", f"https://bigquery.googleapis.com/bigquery/v2/projects/{job_project}/queries/{job_id}",
+                         params={"timeoutMs": timeout_ms, "location": loc, "maxResults": max_rows}, timeout=http_timeout)
         if data.get("jobComplete"):
           break
       else:
