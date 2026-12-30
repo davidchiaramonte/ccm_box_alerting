@@ -432,6 +432,9 @@ def inspect_billing(gcp, s, args, scope, report, found):
     report.add(area, "billing export tables", g.INFO, "none found")
   for fqn, b in sorted(found.billing.items(), key=lambda kv: (not kv[1].get("live"), kv[1]["kind"], kv[0])):
     label = fqn + (" (in the tfvars)" if fqn in (configured, configured_detailed) else "")
+    if not b.get("readable") and "(not found)" in b.get("error", "") and b["found_by"] == "Asset Inventory":
+      report.add(area, label, g.INFO, "listed by Asset Inventory but no longer exists (its index lags); ignored")
+      continue
     if not b.get("readable"):
       report.add(area, label, g.WARN, f"{b['kind']} export, billing account {b['billing_account']} "
                  f"(found by {b['found_by']}); can't read it: {b['error']}",
@@ -499,6 +502,19 @@ def inspect_billing(gcp, s, args, scope, report, found):
 # ---------------------------------------------------------------------------
 # Recommender export
 # ---------------------------------------------------------------------------
+
+
+def stopped_exports(found, s):
+  """Exports in this deployment's location whose transfer is disabled or failing: fix those, don't add another."""
+  out = []
+  for r in found.rec.values():
+    if r.get("live") or not r.get("exists") or not g.same_location(r["location"], s["location"]):
+      continue
+    ts = [found.transfers[n] for n in r["transfers"]]
+    if any(t.get("disabled") or t.get("last_run", {}).get("state") == "FAILED" for t in ts):
+      out.append(r)
+  return sorted(out, key=lambda r: (not any(found.transfers[n].get("disabled") for n in r["transfers"]),
+                                    r.get("newest_age_days") or 1e9))
 
 
 def configured_rec(s):
@@ -582,6 +598,9 @@ def inspect_recommender(gcp, s, args, report, found):
     report.add(area, "export tables and transfers", g.INFO, "none found")
   for key, r in sorted(found.rec.items(), key=lambda kv: (not kv[1].get("live"), kv[0])):
     label = key + (" (the pipeline reads this)" if key == configured else "")
+    if not r["exists"] and not r["transfers"]:
+      report.add(area, label, g.INFO, "listed by Asset Inventory but the dataset no longer exists (its index lags); ignored")
+      continue
     bits = []
     for name in REC_TABLES:
       tv = r["tables"].get(name)
@@ -623,6 +642,18 @@ def inspect_recommender(gcp, s, args, report, found):
              "locations, so it can't be used here.")
     elif r["live"]:
       status = g.PASS
+    elif any(found.transfers[n].get("disabled") for n in r["transfers"]):
+      status = g.WARN
+      age = r.get("newest_age_days")
+      if age is not None:
+        bits.append(f"newest data {age:.0f} days old")
+      stopped = next(n for n in r["transfers"] if found.transfers[n].get("disabled"))
+      fix = ("Its transfer is disabled, so the export has stopped. Re-enable it instead of creating another export "
+             "(BigQuery > Data transfers > the transfer > Enable transfer). A transfer that stops by itself has usually "
+             "lost its owner's credentials, so move it to a service account first: bq update --transfer_config "
+             f"--update_credentials --service_account_name=<name>@{r['project']}.iam.gserviceaccount.com {stopped}. "
+             "The service account must be in that project, with Recommender Exporter on the organization and write "
+             "access to the dataset.")
     elif any(found.transfers[n].get("last_run", {}).get("state") == "FAILED" for n in r["transfers"]):
       status = g.WARN
       fix = ("The last run failed. \"recommender.resources.export\" in the error means the identity it runs as lacks "
@@ -665,6 +696,21 @@ def inspect_recommender(gcp, s, args, report, found):
     else:
       msg = (f"Live export: {best['dataset']}. The CCM toolkit reads it (recommendations_project_id / "
              "recommendations_dataset_name in its tfvars) and builds the views this toolkit uses.")
+  elif stopped_exports(found, s):
+    stopped = stopped_exports(found, s)
+    best = next((r for r in stopped if r["dataset"] == configured), stopped[0])
+    choice, suggested = "fix_existing", best["dataset"]
+    names = ", ".join(f"\"{found.transfers[n].get('display_name') or n.split('/')[-1]}\"" for n in best["transfers"])
+    disabled = any(found.transfers[n].get("disabled") for n in best["transfers"])
+    msg = (f"The organization's export {best['dataset']} has stopped: its transfer {names} is "
+           + ("disabled" if disabled else "failing") + ". Don't create another one; "
+           + ("re-enable it" if disabled else "fix its runs")
+           + (" (the fix above; ccm-core-troubleshoot, Exports)." if CAN_CREATE else " (the fix above)."))
+    if CAN_CREATE:
+      msg += (" Then point recommendations_project_id / recommendations_dataset_name at it (leave them blank when it's "
+              "in the billing export's dataset), and switch on enable_recommendations once it's live again.")
+    else:
+      msg += " The CCM toolkit reads it again once it's live."
   else:
     choice = "create_or_skip"
     if CAN_CREATE:
