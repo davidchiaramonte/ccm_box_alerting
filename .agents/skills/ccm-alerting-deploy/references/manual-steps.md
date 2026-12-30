@@ -2,6 +2,16 @@
 
 These are things the user does, or that you do only after they say yes. Show the exact command and what it changes first.
 
+## Turn on the Cloud Billing export
+
+When `check_exports.py` finds no live standard export (the CCM toolkit needs it too), or no detailed export for utilization's per-resource cost. Only the console can do this (no API or Terraform), with **Billing Account Administrator** or **Billing Account Costs Manager**, plus **BigQuery User** on the project that holds the data:
+
+1. Create a BigQuery dataset in a **multi-region location (US or EU)**, the same location as the CCM toolkit. A multi-region dataset gets the previous month backfilled when the export is first turned on; a regional one gets data only from that day.
+2. Billing → the billing account → **Billing export** → **BigQuery export** → **Standard usage cost** (and **Detailed usage cost** for utilization) → **Edit settings** → the project and dataset → **Save**.
+3. Rerun `check_exports.py` until the export shows as live (first data within hours; the backfill can take up to 5 days).
+
+A new export holds at most about 2 months. Daily anomaly alerts need about 90 days of history: keep the daily trigger off until then (the preflight's "history for ARIMA" gives the date).
+
 ## Terraform state in a GCS bucket
 
 Same procedure as in the CCM repository's deploy skill: a versioned bucket, `terraform/backend.tf` with `backend "gcs" {}`, and `terraform init -backend-config="bucket=<bucket>" -backend-config="prefix=ccm-alerting/<env>"`. Use a different prefix from the CCM toolkit's. Creating the bucket and migrating state need approval.

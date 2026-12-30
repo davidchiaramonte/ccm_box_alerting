@@ -31,7 +31,7 @@
 | Metrics-scope project | `utilization_metrics_projects` and `realtime_metrics_projects`: a metrics-scope project covering every project with these services, with Monitoring Viewer for `gsvc-ccm-rt-collector-pd` | Q4 |
 | IAM grants | Monitoring Viewer (above), and BigQuery Data Viewer on `box-prod-pcloud-dwh-global.gcp_billing` for `gsvc-ccm-scheduler-pd` (and for `gsvc-ccm-cloudrun-pd` if daily CUD alerts are on). If the deployer can't make these: `manage_external_iam = false` and a Box admin grants them | U3 |
 | Tableau access | BigQuery Data Viewer on `utilization` for Tableau's service account, plus read access to `anomaly_detection.project_owner_mapping` | U3 |
-| Recommender export | Set up in `ccm_box` (`enable_recommendations`); needed for Recommender rows and Recommender-aware prompts | B2 |
+| Recommender export | Run `check_exports.py` (in either repository). If Box has no standard Recommender export (`box-prod-dp-corteza.recommendations` holds GKE autoscaler tables, not `recommendations_export`), create one from `ccm_box` (`create_recommender_export`), then turn on its `enable_recommendations` once the export has data. Needed for Recommender rows and Recommender-aware prompts | B2 |
 | Slack app and secrets | One app (bot scopes `chat:write`, `im:write`, `users:read`, `users:read.email`), webhooks for the FinOps channel(s). Box adds `ccm-slack-bot-token-pd`, `ccm-daily-slack-webhook-pd`, `ccm-rt-slack-webhook-pd` | B9 |
 | Owner mapping source | Where Box's project → owner email list comes from, to load `project_owner_mapping` | — |
 | Real-time modules | Whether to turn on `enable_realtime_cost` / `enable_realtime_alerts` (off in `prod.tfvars`) | B6 |

@@ -4,7 +4,9 @@ Standard library only (Python 3.8+). Calls the Google Cloud REST APIs with the
 access token of the active gcloud account (or --account), so the scripts behave
 the same on macOS, Linux, Cloud Shell and Windows. Nothing here changes any
 resource: the only POST calls are BigQuery queries (dry runs and SELECTs on
-metadata or small date ranges) and testIamPermissions.
+metadata or small date ranges), testIamPermissions and getAncestry (both reads).
+Scripts that change things (enable_apis.py, run_pipeline.py, ...) make their own
+calls, and only with --yes or --execute.
 """
 
 import datetime
@@ -14,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -153,8 +156,10 @@ class ApiError(Exception):
 class Gcp:
   """Minimal REST client using a gcloud access token."""
 
-  def __init__(self, account=None):
+  def __init__(self, account=None, quota_project=None):
     self.account = account
+    # Project to bill API quota to when gcloud's shared client project is rate-limited (HTTP 429).
+    self.quota_project = quota_project
     args = ["gcloud", "auth", "print-access-token"] + (["--account", account] if account else [])
     code, out, err = run(args, timeout=60)
     if code != 0 or not out:
@@ -169,45 +174,55 @@ class Gcp:
     code, out, _ = run(["gcloud", "config", "get-value", "account"], timeout=30)
     return out if code == 0 else ""
 
-  def call(self, method, url, body=None, params=None, timeout=60):
+  def call(self, method, url, body=None, params=None, timeout=60, headers=None):
     if params:
       url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, doseq=True)
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Authorization", "Bearer " + self.token)
     req.add_header("Content-Type", "application/json")
-    try:
-      with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-      raw = e.read().decode("utf-8", "replace")
-      message, reason = raw[:500], ""
+    for key, value in (headers or {}).items():
+      req.add_header(key, value)
+    for attempt in range(4):
       try:
-        err = json.loads(raw).get("error", {})
-        message = err.get("message", message)
-        for d in err.get("details", []) or []:
-          reason = d.get("reason", reason)
-        reason = reason or err.get("status", "")
-      except ValueError:
-        pass
-      raise ApiError(e.code, message, reason)
-    except urllib.error.URLError as e:
-      raise ApiError(0, f"Network error calling {url.split('?')[0]}: {e.reason}")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+          raw = resp.read().decode("utf-8")
+          return json.loads(raw) if raw else {}
+      except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        if e.code in (429, 503) and attempt < 3:
+          time.sleep(2 ** (attempt + 1))  # rate limited or briefly unavailable: back off and retry
+          quota = getattr(self, "quota_project", None)
+          if e.code == 429 and attempt == 2 and quota and not req.has_header("X-goog-user-project"):
+            req.add_header("X-Goog-User-Project", quota)
+          continue
+        message, reason = raw[:500], ""
+        try:
+          err = json.loads(raw).get("error", {})
+          message = err.get("message", message)
+          for d in err.get("details", []) or []:
+            reason = d.get("reason", reason)
+          reason = reason or err.get("status", "")
+        except ValueError:
+          pass
+        raise ApiError(e.code, message, reason)
+      except urllib.error.URLError as e:
+        raise ApiError(0, f"Network error calling {url.split('?')[0]}: {e.reason}")
+    raise ApiError(429, f"Still rate limited after retries: {url.split('?')[0]}")
 
-  def get(self, url, params=None):
-    return self.call("GET", url, params=params)
+  def get(self, url, params=None, headers=None):
+    return self.call("GET", url, params=params, headers=headers)
 
-  def post(self, url, body, params=None):
-    return self.call("POST", url, body=body, params=params)
+  def post(self, url, body, params=None, headers=None):
+    return self.call("POST", url, body=body, params=params, headers=headers)
 
-  def list_all(self, url, key, params=None, limit=2000):
+  def list_all(self, url, key, params=None, limit=2000, headers=None):
     items, token = [], None
     params = dict(params or {})
     while True:
       if token:
         params["pageToken"] = token
-      data = self.get(url, params)
+      data = self.get(url, params, headers=headers)
       items.extend(data.get(key, []) or [])
       token = data.get("nextPageToken")
       if not token or len(items) >= limit:
@@ -220,6 +235,25 @@ class Gcp:
 
   def billing_info(self, project_id):
     return self.get(f"https://cloudbilling.googleapis.com/v1/projects/{project_id}/billingInfo")
+
+  def organization_of(self, project_id):
+    """Numeric ID of the organization the project belongs to (through any folders), or '' if it has none."""
+    data = self.post(f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}:getAncestry", {})
+    for a in data.get("ancestor", []) or []:
+      rid = a.get("resourceId", {})
+      if rid.get("type") == "organization":
+        return rid.get("id", "")
+    return ""
+
+  def org_permissions(self, org_id, permissions):
+    data = self.post(f"https://cloudresourcemanager.googleapis.com/v1/organizations/{org_id}:testIamPermissions",
+                     {"permissions": sorted(set(permissions))})
+    return set(data.get("permissions", []) or [])
+
+  def billing_account_permissions(self, account_id, permissions):
+    data = self.post(f"https://cloudbilling.googleapis.com/v1/billingAccounts/{account_id}:testIamPermissions",
+                     {"permissions": sorted(set(permissions))})
+    return set(data.get("permissions", []) or [])
 
   def granted_permissions(self, project_id, permissions):
     data = self.post(f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}:testIamPermissions",
@@ -244,6 +278,21 @@ class Gcp:
 
   def secret(self, project_id, secret_id):
     return self.get(f"https://secretmanager.googleapis.com/v1/projects/{project_id}/secrets/{secret_id}")
+
+  # --- Cloud Asset Inventory (Cloud Asset Viewer on the scope, e.g. organizations/123) ---
+
+  def asset_search(self, scope, asset_types, query="", limit=5000, headers=None):
+    params = {"assetTypes": asset_types, "pageSize": 500}
+    if query:
+      params["query"] = query
+    return self.list_all(f"https://cloudasset.googleapis.com/v1/{scope}:searchAllResources", "results", params,
+                         limit=limit, headers=headers)
+
+  def asset_list(self, scope, asset_types, limit=5000, headers=None):
+    """Current assets with their resource data (searchAllResources doesn't return every field)."""
+    return self.list_all(f"https://cloudasset.googleapis.com/v1/{scope}/assets", "assets",
+                         {"assetTypes": asset_types, "contentType": "RESOURCE", "pageSize": 1000},
+                         limit=limit, headers=headers)
 
   # --- BigQuery ---
 
@@ -306,14 +355,26 @@ class Gcp:
   def scheduler_job(self, project_id, region, name):
     return self.get(f"https://cloudscheduler.googleapis.com/v1/projects/{project_id}/locations/{region}/jobs/{name}")
 
-  def transfer_configs(self, project_id, location):
+  def transfer_configs(self, project_id, location, data_source=None):
     loc = location.lower()
+    params = {"pageSize": 200}
+    if data_source:
+      params["dataSourceIds"] = data_source
     return self.list_all(f"https://bigquerydatatransfer.googleapis.com/v1/projects/{project_id}/locations/{loc}/transferConfigs",
-                         "transferConfigs", {"pageSize": 200})
+                         "transferConfigs", params)
+
+  def transfer_config(self, config_name):
+    return self.get(f"https://bigquerydatatransfer.googleapis.com/v1/{config_name}")
 
   def transfer_runs(self, config_name, limit=3):
     data = self.get(f"https://bigquerydatatransfer.googleapis.com/v1/{config_name}/runs", {"pageSize": limit})
     return data.get("transferRuns", []) or []
+
+  def transfer_errors(self, run_name, limit=20):
+    """ERROR messages logged by a transfer run (a failed run's errorStatus is often empty)."""
+    data = self.get(f"https://bigquerydatatransfer.googleapis.com/v1/{run_name}/transferLogs",
+                    {"pageSize": limit, "messageTypes": "ERROR"})
+    return [m.get("messageText", "") for m in data.get("transferMessages", []) or []]
 
 
 def _cell(value, field_type=None, mode=None):

@@ -12,12 +12,13 @@ This toolkit runs **in the same project as the CCM toolkit** and reads its datas
 | File | Use |
 | :--- | :--- |
 | `scripts/preflight.py` | Read-only checks (Stage 1) |
+| `scripts/check_exports.py` | Read-only discovery of the billing exports (standard and detailed) and the Recommender export (Stage 1) |
 | `scripts/enable_apis.py` | Lists missing APIs (including Compute Engine for Cloud Build); with `--yes` turns them on (Stage 4, a change) |
 | `scripts/run_transfer.py` | Shows a scheduled query; with `--execute` starts it now, for example retraining the ARIMA model (a change) |
 | `references/modules.md` | What each optional module does, what it needs, what it costs |
 | `references/variables.md` | Every Terraform variable (generated from `terraform/variables.tf`) |
 | `references/iam-and-apis.md` | Roles, who grants them, APIs, org policies, Cloud Build |
-| `references/manual-steps.md` | Slack app, secrets, SMTP, owner mapping, daily trigger, state bucket, removing modules |
+| `references/manual-steps.md` | Turning on the billing export, Slack app, secrets, SMTP, owner mapping, daily trigger, state bucket, removing modules |
 | `assets/deployment-summary.md` | Template for the Stage 3 summary |
 
 **File names.** `<env>` below is this deployment's file name stem: the `environment` value (`np`, `pd`), plus `-<instance_id>` when `instance_id` isn't blank (for example `np-pp`), so two instances never share files. A profile can name another stem (Box: `prod`). Use the same stem for the tfvars, summary, preflight JSON, plan file, commands file and state prefix.
@@ -34,6 +35,17 @@ This toolkit runs **in the same project as the CCM toolkit** and reads its datas
 ⛔ Wait until the user confirms the account, project, environment, instance and mode.
 
 ## Stage 1: Check (read-only; no need to ask)
+
+**The exports.** If the billing exports aren't known yet (or the CCM tfvars isn't at hand), find them:
+
+```bash
+python3 .agents/skills/ccm-alerting-deploy/scripts/check_exports.py --project <project> \
+  --json-out terraform/environments/<env>.exports.json
+```
+
+It reports every standard and detailed billing export it can see (organization-wide with Cloud Asset Viewer, otherwise the named projects), which are live, and the Recommender export. Use the same standard export as the CCM toolkit; utilization needs the detailed one for per-resource cost. **No live standard export:** ⛔ stop; the CCM toolkit can't run either. The steps to turn it on are in `references/manual-steps.md`. **No Recommender export:** this repository never creates exports. It's created from the CCM repository (`ccm-core-deploy`, `create_recommender_export`); until the CCM toolkit builds `vw_active_recommendations`, keep `enable_recommendations_in_alerts` and `utilization_include_recommendations` off.
+
+**The deployment:**
 
 ```bash
 python3 .agents/skills/ccm-alerting-deploy/scripts/preflight.py \
@@ -61,7 +73,7 @@ Start from `terraform/environments/<env>.tfvars` if it exists and is this deploy
 | Who's copied | `cc_emails` | A FinOps distribution list |
 | Daily trigger | `daily_alert_schedule` | **`null` (recommended):** the CCM pipeline calls `anomaly_detection.sp_run_daily_alerting` right after each run (Stage 6 wires it). **Otherwise** a fixed UTC time that's always after the CCM run, e.g. `every day 12:00` |
 | Gemini | `gemini_model_name`, `gemini_thinking_budget`, `gemini_max_output_tokens` | Keep the defaults unless the user has a reason |
-| Recommender in alert prompts | `enable_recommendations_in_alerts` | Only if the CCM toolkit has `enable_recommendations = true` |
+| Recommender in alert prompts | `enable_recommendations_in_alerts` | Only if the CCM toolkit has `enable_recommendations = true` (with data in its Recommender export). A missing export is created from the CCM repository, never here |
 | CUD alerts | `cud_utilization_daily_alerts`, `cud_unused_realtime_alerts`, thresholds | Off by default. They go to the FinOps channel only |
 | Real-time cost | `enable_realtime_cost`, `realtime_metrics_projects`, `realtime_matured_hours`, `realtime_settled_hours` | Off by default. Use a metrics-scope project in `realtime_metrics_projects`. Calibrate the hours with the CCM repository's Cost Nowcast query 00 (`references/modules.md`), or keep the defaults and say so |
 | Real-time alerts | `enable_realtime_alerts`, `realtime_alert_channels`, `realtime_notify_interval_minutes` | Needs real-time cost |

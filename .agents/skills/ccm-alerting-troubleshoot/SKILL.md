@@ -1,6 +1,6 @@
 ---
 name: ccm-alerting-troubleshoot
-description: Diagnoses and fixes problems with the CCM anomaly alerting toolkit (no alerts or unexpected alerts, failed scheduled queries or ARIMA training, the daily trigger through the CCM hook, Cloud Run and remote-function errors, Slack and email delivery statuses, Gemini truncation, Cloud Build and Terraform errors, real-time and utilization collector problems). Use when alerts are missing, wrong or duplicated, verify reports FAIL, or Terraform errors while deploying this repository.
+description: Diagnoses and fixes problems with the CCM anomaly alerting toolkit (no alerts or unexpected alerts, failed scheduled queries or ARIMA training, the daily trigger through the CCM hook, Cloud Run and remote-function errors, Slack and email delivery statuses, Gemini truncation, Cloud Build and Terraform errors, real-time and utilization collector problems, missing billing or Recommender exports). Use when alerts are missing, wrong or duplicated, verify or check_exports reports FAIL, or Terraform errors while deploying this repository.
 ---
 
 # Troubleshoot the CCM anomaly alerting toolkit
@@ -26,3 +26,4 @@ description: Diagnoses and fixes problems with the CCM anomaly alerting toolkit 
 | 403 on the billing dataset or metrics projects during apply; other Terraform errors | Terraform |
 | Real-time samples stale, collector errors, prices 0 | Real-time cost |
 | Utilization cost empty, no recommendations, collector errors | Utilization |
+| `check_exports.py`: no live billing export, or no Recommender export | Exports |

@@ -50,7 +50,7 @@ Each alert email includes a short Gemini-generated explanation and corrective ac
 
 Set `enable_recommendations_in_alerts = true` to add the project's active Google Cloud Recommender recommendations (top 5 by estimated monthly savings, excluding CUD purchases) to the Gemini prompt, so corrective actions can name specific resources and Google's estimated savings.
 
-Prerequisites: the CCM toolkit must run with `enable_recommendations = true` and a Recommender BigQuery export, which creates `vw_active_recommendations` in the billing dataset.
+Prerequisites: the CCM toolkit must run with `enable_recommendations = true` and a Recommender BigQuery export, which creates `vw_active_recommendations` in the billing dataset. No export yet? It's created from the CCM toolkit repository (`create_recommender_export`), not here; `.agents/skills/ccm-alerting-deploy/scripts/check_exports.py` (read-only) shows which billing and Recommender exports exist and are live.
 
 
 ## Alert channels: email, owner Slack DMs, FinOps Slack channel

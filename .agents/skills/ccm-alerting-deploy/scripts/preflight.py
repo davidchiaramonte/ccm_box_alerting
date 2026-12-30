@@ -270,9 +270,18 @@ def check_ccm(report, gcp, s):
       r = rows[0] if rows else {}
       if r.get("first_d"):
         days = (datetime.date.fromisoformat(r["last_d"]) - datetime.date.fromisoformat(r["first_d"])).days + 1
+        if days < 90:
+          fix = ("Under about 90 days the daily anomaly model is unreliable: deploy, but keep the daily alert trigger off "
+                 "(daily_alert_schedule = null, and sp_run_daily_alerting not yet in the CCM toolkit's "
+                 f"post_pipeline_procedures) until around "
+                 f"{datetime.date.fromisoformat(r['first_d']) + datetime.timedelta(days=90)}. A new billing export "
+                 "holds at most about 2 months.")
+        elif days < 395:
+          fix = "The model trains on the trailing 400 days; with less, yearly seasonality is weaker."
+        else:
+          fix = ""
         report.add(area, "history for ARIMA", g.PASS if days >= 395 else g.WARN,
-                   f"{r['first_d']} → {r['last_d']} ({days} days, {r['projects']} projects)",
-                   "" if days >= 395 else "The model trains on the trailing 400 days; with less, yearly seasonality is weaker.")
+                   f"{r['first_d']} → {r['last_d']} ({days} days, {r['projects']} projects)", fix)
         report.fact("ccm_history_days", days)
       else:
         report.add(area, "history for ARIMA", g.FAIL, "project_daily_spend is empty", "Run the CCM pipeline first.")

@@ -129,3 +129,13 @@ gcloud pubsub subscriptions seek ccm-cost-anomalies-push-<env> --time=<now> --pr
 | No recommendations yet | Rules need about 24 hours of observations (`min_hours_observed` in `util_settings`) | Wait a day |
 | A service has no rows | Service not in `utilization_services`, project outside `utilization_metrics_projects`, or no Monitoring access there | Add it, or grant Monitoring Viewer |
 | Collector errors for one service | Read the job execution's logs; each service is collected separately | Fix that service's access, or remove it from `utilization_services` |
+
+## Exports
+
+**No live billing export.** `check_exports.py` reports `FAIL no live standard billing export found`, or only stale exports. The CCM toolkit can't run without one, so neither can this toolkit. Ask the user where it should be and rerun with `--projects <billing project>` (an organization-wide search needs Cloud Asset Viewer on the organization). If there's none, a billing account admin turns it on in the console (`ccm-alerting-deploy`, `references/manual-steps.md`); there's no API for it.
+
+**No detailed export.** Utilization collects metrics, but cost and savings stay empty (caveat U-B). Turn on the detailed usage cost export in the same console page, then set `raw_billing_detailed_table_name` if its name isn't the standard one with `resource_` added.
+
+**Under 90 days of history.** A new billing export holds at most about 2 months. The daily anomaly model needs about 90 days: keep the daily trigger off (`daily_alert_schedule = null`, and `sp_run_daily_alerting` not yet in the CCM toolkit's `post_pipeline_procedures`) until the date the preflight gives.
+
+**No Recommender export, or `vw_active_recommendations` missing.** This repository reads recommendations only through the CCM toolkit's view. Create the export from the CCM repository (`ccm-core-deploy`: `create_recommender_export`, then `enable_recommendations` once it has data). Until then, keep `enable_recommendations_in_alerts` and `utilization_include_recommendations` off.
